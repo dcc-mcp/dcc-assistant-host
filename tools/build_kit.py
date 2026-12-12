@@ -1,0 +1,264 @@
+"""Assemble an offline DCC Buddy kit from reviewed pure-Python wheels and web assets."""
+
+import argparse
+import base64
+import csv
+import hashlib
+import io
+import json
+import re
+import stat
+import sys
+import tempfile
+import zipfile
+from email.parser import BytesParser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+import stage_web  # noqa: E402
+
+from dcc_assistant_host import __version__, bundle  # noqa: E402
+
+SDK = "dcc-assistant-host"
+SERVICE = "dcc-buddy-service.exe"
+HOSTS = {
+    "maya-assistant": ("maya", "maya_assistant"),
+    "houdini-assistant": ("houdini", "houdini_assistant"),
+    "3dsmax-assistant": ("3dsmax", "max_assistant"),
+    "blender-assistant": ("blender", "blender_assistant"),
+    "unreal-assistant": ("unreal", "unreal_assistant"),
+}
+ADAPTERS = {
+    "auroraview-" + host: "auroraview_" + host for host in ("maya", "houdini", "3dsmax", "blender")
+}
+PACKAGES = {
+    SDK: "dcc_assistant_host",
+    **{dist: module for dist, (_, module) in HOSTS.items()},
+    **ADAPTERS,
+}
+WEB = "python/dcc_assistant_host/_web/"
+NATIVE = "python/dcc_assistant_host/_native/"
+MAX_INPUT = 256 * 1024 * 1024
+MAX_WHEEL = 32 * 1024 * 1024
+_ALLOWED = {".py", ".mcr", ".pypanel", ".toml", ".typed", ".json", ".pyi"}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read(path, limit=MAX_INPUT):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError("Expected a regular, bounded build input: " + path.name)
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Oversized build input")
+    return data
+
+
+def _record_hash(data):
+    encoded = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+    return "sha256=" + encoded.rstrip(b"=").decode("ascii")
+
+
+def _wheel(data):
+    """Read a trusted build input without running it or extracting arbitrary paths."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if len(entries) > 4096 or sum(e.file_size for e in entries) > MAX_WHEEL:
+            raise ValueError("Wheel is too large")
+        members = {}
+        seen = set()
+        for entry in entries:
+            name = entry.filename
+            kind = stat.S_IFMT(entry.external_attr >> 16)
+            if (
+                entry.orig_filename != name
+                or name.casefold() in seen
+                or kind not in (0, stat.S_IFREG)
+                or any(
+                    not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", part)
+                    or part.endswith(".")
+                    or stage_web.RESERVED.match(part)
+                    for part in name.split("/")
+                    if part != ".release-sha256"
+                )
+            ):
+                raise ValueError("Unsafe wheel member")
+            seen.add(name.casefold())
+            members[name] = archive.read(entry)
+    (metadata_name,) = (k for k in members if re.fullmatch(r"[^/]+\.dist-info/METADATA", k))
+    info = metadata_name.rsplit("/", 1)[0] + "/"
+    metadata = BytesParser().parsebytes(members[metadata_name])
+    dist = re.sub("[-_.]+", "-", metadata["Name"].lower())
+    if dist not in PACKAGES or not metadata["Version"]:
+        raise ValueError("Unknown or unversioned distribution")
+    if dist not in ADAPTERS and metadata["Version"] != __version__:
+        raise ValueError("Mismatched DCC Buddy package version")
+    if dist in HOSTS and not any(
+        re.fullmatch(r"dcc[-_]assistant[-_]host==" + re.escape(__version__), dep.replace(" ", ""))
+        for dep in metadata.get_all("Requires-Dist", [])
+    ):
+        raise ValueError("Host does not pin the expected SDK")
+    wheel = BytesParser().parsebytes(members[info + "WHEEL"])
+    if wheel.get("Root-Is-Purelib", "").lower() != "true":
+        raise ValueError("Native wheels must be provisioned through the DCC")
+    record = info + "RECORD"
+    rows = list(csv.reader(io.StringIO(members[record].decode("utf-8"))))
+    if len(rows) != len(members) or {row[0] for row in rows} != set(members):
+        raise ValueError("Incomplete wheel RECORD")
+    module = PACKAGES[dist] + "/"
+    copied = {}
+    for name, expected, length in rows:
+        value = members[name]
+        if name == record:
+            continue
+        if _record_hash(value) != expected or str(len(value)) != length:
+            raise ValueError("Wheel RECORD digest mismatch")
+        if name.startswith(info):
+            suffix = name[len(info) :]
+            if suffix in {"LICENSE", "NOTICE", "licenses/LICENSE", "licenses/NOTICE"}:
+                copied["licenses/" + dist + "/" + suffix.split("/")[-1]] = value
+            continue
+        if name.startswith("dcc_assistant_host/_web/") and dist == SDK:
+            # Always use the independently verified archive, even for pre-staged wheels.
+            continue
+        if not name.startswith(module) or Path(name).suffix not in _ALLOWED:
+            raise ValueError("Unexpected package payload: " + name)
+        copied["python/" + name] = value
+    if "python/" + module + "__init__.py" not in copied:
+        raise ValueError("Missing Python package")
+    if "licenses/" + dist + "/LICENSE" not in copied:
+        raise ValueError("Missing distribution license")
+    return dist, metadata["Version"], copied
+
+
+def _web_payload(archive):
+    pin = bundle.PIN
+    with tempfile.TemporaryDirectory() as scratch:
+        staged = Path(scratch) / "web"
+        stage_web.stage(archive, staged, pin)
+        if not bundle._verify_assets(staged.resolve()):
+            raise ValueError("Archive does not match the per-file release pins")
+        files = {
+            WEB + path.relative_to(staged).as_posix(): path.read_bytes()
+            for path in sorted(staged.rglob("*"))
+            if path.is_file()
+        }
+    data = read(archive, stage_web.MAX_BYTES)
+    if digest(data) != pin.sha256:
+        raise ValueError("Archive changed during staging")
+    return files, data
+
+
+def _package(wheels, archive, service, service_sha256, service_licenses):
+    files, raw_archive = _web_payload(archive)
+    distributions = {}
+    for wheel in wheels:
+        data = read(wheel, MAX_WHEEL)
+        dist, version, payload = _wheel(data)
+        if dist in distributions or set(files).intersection(payload):
+            raise ValueError("Duplicate wheel or path")
+        distributions[dist] = {"version": version, "sha256": digest(data)}
+        files.update(payload)
+    hosts = sorted(HOSTS[dist][0] for dist in distributions if dist in HOSTS)
+    if SDK not in distributions or not hosts:
+        raise ValueError("Expected the DCC Buddy SDK and at least one host")
+    for adapter in set(distributions).intersection(ADAPTERS):
+        if adapter[len("auroraview-") :] not in hosts:
+            raise ValueError("Adapter does not match a selected host")
+    for name in ("bundle.py", "installer.py", "desktop.py", "surface.py", "web_bridge.py"):
+        if files["python/dcc_assistant_host/" + name] != read(
+            ROOT / "src/dcc_assistant_host" / name
+        ):
+            raise ValueError("Rebuild SDK wheel after source changes: " + name)
+    if "unreal" in hosts:
+        files["unreal/" + bundle.PIN.filename] = raw_archive
+    native = None
+    if service is not None:
+        if service.name != SERVICE or not service_licenses:
+            raise ValueError("Provide the Windows service and its license directory")
+        data = read(service)
+        if digest(data) != service_sha256:
+            raise ValueError("Unexpected service digest")
+        native = {"name": SERVICE, "sha256": service_sha256}
+        files[NATIVE + SERVICE] = data
+        files[NATIVE + ".service-sha256"] = (service_sha256 + "\n").encode("ascii")
+        for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"):
+            source = service_licenses / name
+            if name == "LICENSE" or source.exists():
+                files["licenses/desktop/" + name] = read(source)
+    elif service_sha256 or service_licenses:
+        raise ValueError("Unexpected service options for a desktop-only kit")
+    files["installer.py"] = files["python/dcc_assistant_host/installer.py"]
+    files["README.md"] = read(ROOT / "docs/quickstart.md")
+    files["docs/installer.md"] = read(ROOT / "docs/installer.md")
+    files["launch/environment.ps1"] = read(ROOT / "launch/environment.ps1")
+    files["launch/entry.py"] = read(ROOT / "launch/entry.py")
+    for host in hosts:
+        files["launch/open_" + host + ".py"] = (
+            "from pathlib import Path\nimport runpy\n\n"
+            "runpy.run_path(str(Path(__file__).with_name('entry.py')), "
+            f"init_globals={{'DCC_BUDDY_HOST': '{host}'}})\n"
+        ).encode("ascii")
+    metadata = {
+        "channel": "integration-preview",
+        "version": __version__,
+        "hosts": hosts,
+        "distributions": distributions,
+        "web": bundle.PIN._asdict(),
+        "service": native,
+        "files": {name: digest(value) for name, value in files.items()},
+    }
+    files["manifest.json"] = json.dumps(metadata, sort_keys=True, indent=2).encode("utf-8")
+    return files, metadata
+
+
+def build(wheels, archive, output, service=None, service_sha256=None, service_licenses=None):
+    files, meta = _package(wheels, archive, service, service_sha256, service_licenses)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "DCC-Buddy/"
+    with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
+        temp = Path(scratch) / "kit.zip"
+        with zipfile.ZipFile(temp, "x") as writer:
+            for name, payload in sorted(files.items()):
+                info = zipfile.ZipInfo(prefix + name, (2000, 1, 1, 0, 0, 0))
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | 0o644) << 16
+                writer.writestr(info, payload, compress_type=zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(temp) as reader:
+            for name, payload in files.items():
+                if reader.read(prefix + name) != payload:
+                    raise ValueError("Archive failed round-trip validation")
+        built = read(temp)
+        with output.open("xb") as stream:
+            stream.write(built)
+    return {
+        "archive": output.name,
+        "sha256": digest(built),
+        "manifest_sha256": digest(files["manifest.json"]),
+        "installer_sha256": digest(files["installer.py"]),
+        "files": len(meta["files"]),
+        "hosts": meta["hosts"],
+        "web": meta["web"],
+        "service": meta["service"],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wheel", type=Path, required=True, action="append", dest="wheels")
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--service", type=Path)
+    parser.add_argument("--service-sha256")
+    parser.add_argument("--service-licenses", type=Path)
+    print(json.dumps(build(**vars(parser.parse_args())), indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,44 @@
-# dcc-assistant-host
+# DCC Buddy host SDK
 
-Shared native host SDK and installer for DCC Buddy panels. Verified web assets, local session binding and optional Qt integration.
+One Python bridge for the DCC Buddy panel in Maya, Houdini, 3ds Max, Blender and Unreal Editor. The host adapter owns the window. [AuroraView](https://github.com/try-auroraview/auroraview) renders the reviewed [DCC Assistant](https://github.com/dcc-mcp/dcc-assistant) web package. DCC-MCP Desktop or the local DCC Buddy service verifies the caller and manages the session.
+
+## Choose an entry point
+
+| Host | What to install | Window owner |
+| --- | --- | --- |
+| [Maya](https://github.com/dcc-mcp/maya-assistant) | Maya plug-in | Maya Qt main window |
+| [Houdini](https://github.com/dcc-mcp/houdini-assistant) | Python Panel or floating tool | Houdini Qt |
+| [3ds Max](https://github.com/dcc-mcp/3dsmax-assistant) | MacroScript action | 3ds Max Qt |
+| [Blender](https://github.com/dcc-mcp/blender-assistant) | Python add-on | BlenderSession |
+| [Unreal 5](https://github.com/dcc-mcp/unreal-assistant) | Python editor menu and packaged dock plugin | Unreal Slate / AuroraView |
+| [Unreal 4.18](https://github.com/dcc-mcp/unreal-assistant) | Separate native Win64 plugin | Unreal Editor / AuroraView FFI |
+
+The Python SDK supports Python 3.7+. Importing it never loads a DCC, Qt or AuroraView, starts a server, or changes system preferences. The legacy UE4.18 implementation has its own native transport and uses the same protocol and web release.
+
+## Install
+
+Use the [offline installation instructions](docs/installer.md) with a verified kit. Install a compatible DCC-MCP adapter and the native AuroraView components for your host. The Python SDK wheel by itself does not include the Windows service or a model runtime. Unstaged source wheels leave the panel disconnected until an approved web bundle is present.
+
+- For a desktop session, enable `DCC_BUDDY_EMBEDDED_ASSISTANT=1` on a compatible DCC-MCP Desktop instance.
+- For use inside a DCC without the desktop window, set `DCC_BUDDY_AUTOSTART=1` for that DCC process and install the packaged service. A read can start it when the descriptor is missing. Repeated reads in one host share a launch attempt.
+
+Both options require the local DCC-MCP Gateway, the appropriate host adapter and a configured local model provider. The host and service must share the same per-user `CUEMESH_HOME`. The Windows service verifies the loopback TCP peer, user, host type, PID and full registered UUID. Chat grants remain in native memory. The bridge exposes bounded read, open, create, send and cancel operations. Losing registration or changing the selected session invalidates delivery. The service only admits the supported read-only scene tools.
+
+## Build and test
+
+See the [deployment kit build guide](docs/build.md) for the Desktop-connected and standalone variants.
+
+Run `vx just check` for the no-SDK unit and loopback protocol tests. To build a standalone SDK wheel with assets, run the following from a clean checkout with Python 3.11+ and the Python build frontend installed.
+
+```sh
+python tools/stage_web.py /path/to/dcc-assistant-web-0.1.0.zip
+python -m build
+```
+
+The offline staging tool requires SHA-256 `11b3018e1251218a355ab3ef6ded7e3ac9701762fc336c629fa2af58ee6892f2`. The native host checks the staged marker and each unpacked file when opening the surface. Updating the release requires a source review of the archive and per-file pins. Never load a remote web app, forward raw credentials to JavaScript, select the foreground editor on behalf of a session or accept an arbitrary command.
+
+## Scope
+
+Session routing is tested independently from the licensed editors. The no-SDK recorder tests use a local HTTP server and never call a real model. Validate a deployment with a real read-only scene request and compare the receipt to the registering process before using it in production.
+
+[MIT license](LICENSE) · [Notices](NOTICE)

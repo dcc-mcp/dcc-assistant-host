@@ -13,3 +13,6 @@ build/
 *.pyd
 *.exe
 .DS_Store
+
+src/dcc_assistant_host/_web/
+src/dcc_assistant_host/_native/

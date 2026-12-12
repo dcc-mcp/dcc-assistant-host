@@ -1,0 +1,261 @@
+"""Native-only client for the Desktop embedded assistant contract."""
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from time import monotonic
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from .context import SUPPORTED_HOSTS, canonical_id
+
+_ROUTE = "/assistant/v1"
+_MAX_RESPONSE = 4 * 1024 * 1024
+_ACTIONS = {"openSession": "open", "createSession": "create", "send": "send", "cancel": "cancel"}
+_SERVICE = Path(__file__).resolve().parent / "_native" / "dcc-buddy-service.exe"
+_service_lock = threading.Lock()
+_service_process = None
+_retry_service_after = 0.0
+
+
+def _start_packaged_service():
+    """Only a staged Windows installation may opt into launching its local broker."""
+    if sys.platform != "win32" or os.environ.get("DCC_BUDDY_AUTOSTART") != "1":
+        return
+    global _service_process, _retry_service_after
+    with _service_lock:
+        if _service_process is not None and _service_process.poll() is None:
+            return
+        now = monotonic()
+        if now < _retry_service_after:
+            return
+        _retry_service_after = now + 15
+        if not _SERVICE.is_file() or _SERVICE.is_symlink():
+            return
+        marker = _SERVICE.with_name(".service-sha256")
+        if marker.is_symlink() or not marker.is_file():
+            raise RuntimeError("Missing DCC Buddy service digest")
+        expected = marker.read_text(encoding="ascii").strip()
+        digest = hashlib.sha256()
+        with _SERVICE.open("rb") as binary:
+            for block in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            raise RuntimeError("DCC Buddy service digest mismatch")
+        _service_process = subprocess.Popen(
+            [str(_SERVICE)],
+            cwd=str(_SERVICE.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+
+class _DesktopRejected(RuntimeError):
+    def __init__(self, status):
+        super().__init__("Desktop rejected the Assistant operation")
+        self.status = status
+
+
+def desktop_endpoint():
+    home = os.environ.get("CUEMESH_HOME")
+    if not home:
+        user = os.environ.get("USERPROFILE") or os.environ.get("HOME") or tempfile.gettempdir()
+        home = Path(user) / ".dcc-buddy" / "cuemesh"
+    descriptor = Path(home) / "run" / "assistant-v1.json"
+    with descriptor.open("rb") as source:
+        raw = source.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("Assistant endpoint descriptor is too large")
+    endpoint = json.loads(raw)
+    if endpoint.get("version") != 1 or not isinstance(endpoint.get("endpoint"), str):
+        raise ValueError("Unsupported Assistant endpoint descriptor")
+    address = urlsplit(endpoint["endpoint"])
+    if (
+        address.scheme != "http"
+        or address.hostname != "127.0.0.1"
+        or address.netloc != "127.0.0.1:{}".format(address.port)
+        or not address.port
+        or address.path != _ROUTE
+        or address.query
+        or address.fragment
+    ):
+        raise ValueError("Assistant endpoint must be an exact loopback address")
+    return address.port
+
+
+class DesktopSession:
+    """Hold the expiring grant and selected conversation in the originating process."""
+
+    def __init__(self, instance_id, dcc_type):
+        if dcc_type not in SUPPORTED_HOSTS:
+            raise ValueError("Unsupported Assistant host")
+        instance_id = canonical_id(instance_id)
+        if instance_id is None:
+            raise ValueError("Expected a complete, nonzero instance UUID")
+        self._instance = {"dccType": dcc_type, "instanceId": instance_id, "pid": os.getpid()}
+        self._port = None
+        self._grant = None
+        self._session_id = None
+        self._requested = False
+        self._next_connect = 0
+        self._run_key = None
+        self._event_cursor = -1
+        self._partial_reply = ""
+
+    def _post(self, operation, payload, timeout=10):
+        if self._instance["pid"] != os.getpid():
+            raise RuntimeError("The originating host process changed")
+        headers = {"Content-Type": "application/json"}
+        if self._grant is not None:
+            headers["Authorization"] = "Bearer " + self._grant
+        envelope = {
+            "version": 1,
+            "instance": self._instance,
+            "operation": operation,
+            "payload": payload,
+        }
+        connection = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
+        try:
+            connection.request("POST", _ROUTE, json.dumps(envelope).encode("utf-8"), headers)
+            response = connection.getresponse()
+            raw = response.read(_MAX_RESPONSE + 1)
+            if response.status != 200:
+                raise _DesktopRejected(response.status)
+            if len(raw) > _MAX_RESPONSE:
+                raise RuntimeError("Desktop Assistant response is too large")
+            reply = json.loads(raw)
+            if reply.get("version") != 1 or reply.get("ok") is not True:
+                raise RuntimeError("Desktop Assistant response is unavailable")
+            return reply["data"]
+        finally:
+            connection.close()
+
+    def _connect(self):
+        now = monotonic()
+        if now < self._next_connect:
+            raise RuntimeError("Waiting to reconnect to Desktop")
+        self._next_connect = now + 2
+        if self._requested:
+            raise RuntimeError("Open the Assistant again to request a new grant")
+        self._requested = True
+        try:
+            grant = self._post("bootstrap", {}, timeout=60).get("grant")
+        except (_DesktopRejected, OSError, http.client.HTTPException):
+            self._requested = False
+            raise
+        if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
+            raise RuntimeError("Desktop did not issue a valid Assistant grant")
+        self._grant = grant
+
+    def _reset_connection(self, port):
+        self._port = port
+        self._grant = None
+        self._session_id = None
+        self._requested = False
+        self._next_connect = 0
+        self._run_key = None
+        self._event_cursor = -1
+        self._partial_reply = ""
+
+    def _snapshot(self):
+        snapshot = self._post("getSnapshot", {"sessionId": self._session_id})
+        runs = snapshot["runs"]
+        latest = runs[-1] if runs else None
+        status = latest["status"] if latest else None
+        active = status in {"queued", "running", "retry_wait", "cancel_requested"}
+        view = {key: snapshot[key] for key in ("agent", "sessions", "sessionId", "messages")}
+        view.update(
+            connected=True,
+            instanceId=self._instance["instanceId"],
+            canCreate=True,
+            canSend=bool(self._session_id and not active),
+            canCancel=active and status != "cancel_requested",
+        )
+        if "composer" in snapshot:
+            view["composer"] = snapshot["composer"]
+        if active:
+            view["pending"] = self._pending_turn(latest["runKey"], view["messages"])
+        elif status == "failed":
+            view["notice"] = {
+                "kind": "error",
+                "text": "本轮执行失败，请检查 Desktop 的模型运行环境。",
+            }
+        return view
+
+    def _pending_turn(self, run_key, messages):
+        if run_key != self._run_key:
+            self._run_key = run_key
+            self._event_cursor = -1
+            self._partial_reply = ""
+        page = self._post("events", {"sessionId": self._session_id, "after": self._event_cursor})
+        for event in page["events"]:
+            data = event["data"]
+            if event["type"] == "prompt.delta" and data.get("runKey") == run_key:
+                self._partial_reply = (self._partial_reply + data["delta"])[-32768:]
+        self._event_cursor = page["after"]
+        user = next((message for message in reversed(messages) if message["role"] == "user"), {})
+        return {
+            "key": run_key,
+            "text": self._partial_reply,
+            "input": user.get("content", ""),
+            "userMessageId": user.get("id"),
+        }
+
+    def call(self, intent):
+        action = intent["type"]
+        if action == "read" or self._grant is not None:
+            try:
+                port = desktop_endpoint()
+            except FileNotFoundError:
+                self._reset_connection(None)
+                if action == "read":
+                    _start_packaged_service()
+                raise
+            if port != self._port:
+                self._reset_connection(port)
+        if action == "read":
+            try:
+                if self._grant is None:
+                    self._connect()
+                return self._snapshot()
+            except ConnectionRefusedError:
+                _start_packaged_service()
+                raise
+            except _DesktopRejected as error:
+                if error.status == 401:
+                    self._reset_connection(self._port)
+                raise
+        if self._grant is None:
+            raise RuntimeError("The Assistant is disconnected")
+        if action in ("send", "cancel") and (
+            not self._session_id or intent.get("sessionId") != self._session_id
+        ):
+            raise RuntimeError("The selected Assistant conversation changed")
+        payload = {key: value for key, value in intent.items() if key != "type"}
+        if action == "send":
+            payload["requestId"] = str(uuid4())
+        response = self._post(_ACTIONS[action], payload)
+        if action == "createSession":
+            self._session_id = response["sessionId"]
+        elif action == "openSession":
+            self._session_id = payload["sessionId"]
+
+    def close(self):
+        if self._grant is None:
+            return
+        try:
+            self._post("revoke", {}, timeout=2)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        finally:
+            self._grant = None
+            self._session_id = None

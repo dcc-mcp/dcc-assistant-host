@@ -1,0 +1,566 @@
+"""Install, inspect, roll back or remove an offline DCC Buddy distribution."""
+
+import sys
+
+# Use the interpreter's own library locations, including embedded Python.
+# encodings has already been loaded at startup. Prefer -I -S to isolate
+# startup itself and preserve the interpreter's isolated search path.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    if not (sys.flags.isolated and sys.flags.no_site):
+        _library = sys.modules["encodings"].__file__.replace("\\", "/").rsplit("/", 2)[0]
+        _trusted = {_library, _library + "/lib-dynload"}
+        if sys.platform == "win32":
+            _base = sys.base_exec_prefix.replace("\\", "/").rstrip("/")
+            _trusted.update((_base, _base + "/DLLs"))
+        sys.path[:] = [p for p in sys.path if p.replace("\\", "/").rstrip("/") in _trusted]
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import unicodedata
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+
+if os.name == "nt":
+    import ctypes
+
+MANIFEST = "manifest.json"
+RECEIPT = ".dcc-buddy.json"
+WORK = ".dcc-buddy-transaction"
+NATIVE = "python/dcc_assistant_host/_native"
+SERVICE = NATIVE + "/dcc-buddy-service.exe"
+SERVICE_MARKER = NATIVE + "/.service-sha256"
+WEB = "python/dcc_assistant_host/_web/"
+ENTRY = WEB + "index.html"
+MARKER = WEB + ".release-sha256"
+CACHE = "__pycache__"
+DEVICE = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", re.I)
+INVALID = re.compile(r'[<>:"\\|?*]')
+BYTECODE = re.compile(r"(.+)\.cpython-3[0-9]+t?(?:\.opt-[12])?\.pyc")
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _is_admin():
+    if os.name == "nt":
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    return os.geteuid() == 0
+
+
+def _plain(path, directory=False):
+    # Python 3.7 lstat on Windows can dereference a junction. Inspect the
+    # directory entry itself before any call that could follow it.
+    if os.name == "nt":
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+        if attrs == -1:
+            raise ctypes.WinError()
+        _require(not attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT, "Reparse point: {}".format(path))
+    info = path.lstat()
+    if directory:
+        _require(stat.S_ISDIR(info.st_mode), "Expected a plain directory: {}".format(path))
+    else:
+        _require(
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+            "Expected a regular file with one link: {}".format(path),
+        )
+    return info
+
+
+def _reserved(part):
+    return part.endswith((" ", ".")) or DEVICE.fullmatch(part.split(".")[0].rstrip(" "))
+
+
+def _local_directory(value, allow_new=False):
+    path = Path(value)
+    _require(value and ".." not in path.parts, "Invalid directory path")
+    if os.name == "nt":
+        _require(not path.anchor or path.is_absolute(), "Ambiguous Windows path")
+    path = Path.cwd() / path
+    if os.name == "nt":
+        _require(
+            re.fullmatch("[a-zA-Z]:", path.drive)
+            and ctypes.windll.kernel32.GetDriveTypeW(path.anchor) in (2, 3, 6)
+            and all(":" not in p and not _reserved(p) for p in path.parts[1:]),
+            "Expected a local, non-device Windows path",
+        )
+    _require(path.parent != path, "Refusing a filesystem root")
+    for parent in reversed(path.parents):
+        _plain(parent, directory=True)
+    try:
+        _plain(path, directory=True)
+    except FileNotFoundError:
+        if not allow_new:
+            raise
+        return path.parent.resolve(strict=True) / path.name, False
+    # Only canonicalize after checking every component, including 8.3 aliases.
+    return path.resolve(strict=True), True
+
+
+def _private_prefix(prefix, exists):
+    # Studio launchers can inherit elevation even for a per-user install.
+    # Never request it. Keep such Windows installations inside LocalAppData.
+    if _is_admin():
+        local = os.environ.get("LOCALAPPDATA")
+        if os.name != "nt" or not local or Path(local) not in prefix.parents:
+            raise ValueError("An administrator may only install under their own LocalAppData")
+    if os.name == "nt":
+        shared = (
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "ProgramData",
+            "PUBLIC",
+        )
+        for key in shared:
+            value = os.environ.get(key)
+            if value:
+                root = Path(value)
+                _require(
+                    prefix != root and root not in prefix.parents, "Refusing a shared location"
+                )
+        _require(prefix.parent != Path(prefix.anchor), "Choose a private parent directory")
+    else:
+        for location in [prefix.parent, prefix] if exists else [prefix.parent]:
+            owner = location.stat()
+            _require(
+                owner.st_uid == os.geteuid() and not owner.st_mode & 0o022,
+                "Expected a private, user-owned installation location",
+            )
+    _require(
+        not any(os.path.lexists(str(parent / RECEIPT)) for parent in prefix.parents),
+        "Refusing a nested DCC Buddy installation",
+    )
+
+
+def _read(path, limit):
+    _plain(path)
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    _require(len(data) <= limit, "Size limit exceeded: {}".format(path))
+    return data
+
+
+def _unique(pairs):
+    result = {}
+    for name, value in pairs:
+        _require(name not in result, "Duplicate JSON key: {!r}".format(name))
+        result[name] = value
+    return result
+
+
+def _invalid_number(value):
+    raise ValueError("Invalid JSON number: " + value)
+
+
+def _object(data):
+    obj = json.loads(
+        data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_number
+    )
+    _require(isinstance(obj, dict), "Expected a JSON object")
+    return obj
+
+
+def _digest(value):
+    _require(
+        isinstance(value, str) and re.fullmatch("[0-9a-fA-F]{64}", value),
+        "Expected a 64-digit SHA-256 digest",
+    )
+    return value.lower()
+
+
+def _inventory(files):
+    """Derive the only allowed directory tree, without resolving any paths."""
+    paths = {}
+    directories = {"": set()}
+    for name in files:
+        parts = name.split("/")
+        _require(
+            len(name) <= 512
+            and len(parts) <= 64
+            and all(
+                p
+                and p.isprintable()
+                and not INVALID.search(p)
+                and not _reserved(p)
+                and p.casefold() != CACHE
+                and (not p.startswith(".") or name in (MARKER, SERVICE_MARKER))
+                for p in parts
+            )
+            and not name.lower().endswith((".pyc", ".pyo")),
+            "Unsafe manifest path: {!r}".format(name),
+        )
+        parent = ""
+        for i, part in enumerate(parts):
+            directory = i < len(parts) - 1
+            child = (parent + "/" if parent else "") + part
+            identity = (child, directory)
+            key = unicodedata.normalize("NFC", child.casefold())
+            _require(
+                paths.setdefault(key, identity) == identity,
+                "Conflicting manifest path: " + name,
+            )
+            directories[parent].add(part)
+            if directory:
+                directories.setdefault(child, set())
+            parent = child
+    return directories
+
+
+def _check_service(meta, files):
+    _require("service" in meta, "Expected a service object or explicit null")
+    service = meta["service"]
+    if service is None:
+        for name in files:
+            path = name.casefold()
+            _require(
+                path != NATIVE
+                and not path.startswith(NATIVE + "/")
+                and path.rsplit("/", 1)[-1] != "dcc-buddy-service.exe",
+                "Desktop-only releases cannot contain the native service or its directory",
+            )
+        return
+    _require(
+        isinstance(service, dict)
+        and service.get("name", Path(SERVICE).name) == Path(SERVICE).name
+        and SERVICE in files
+        and service.get("sha256") == files[SERVICE],
+        "Inconsistent DCC Buddy service metadata",
+    )
+    # The ordinary file pass hashes the actual marker. Pin its only valid
+    # encoding here so CRLF, extra bytes and a rehashed wrong pin all fail.
+    marker = (files[SERVICE] + "\n").encode("ascii")
+    _require(
+        files.get(SERVICE_MARKER) == hashlib.sha256(marker).hexdigest(),
+        "Missing or inconsistent DCC Buddy service marker",
+    )
+
+
+def _check_names(folder, actual, expected):
+    difference = actual ^ expected
+    _require(
+        not difference,
+        "Unexpected or missing paths under {}: {!r}".format(folder, sorted(difference)[:3]),
+    )
+
+
+def _transfer(path, expected, target=None, undo=None):
+    info = _plain(path)
+    sha = hashlib.sha256()
+    with path.open("rb") as reader, target.open("xb") if target else nullcontext() as writer:
+        if writer:
+            undo.callback(target.unlink)
+        while True:
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            sha.update(chunk)
+            if writer:
+                writer.write(chunk)
+    _require(sha.hexdigest() == expected, "SHA-256 mismatch: {}".format(path))
+    return info.st_size
+
+
+class Package:
+    """A pinned manifest plus its strictly derived set of owned files."""
+
+    def __init__(self, root, pin):
+        self.root = root
+        self.pin = _digest(pin)
+        _plain(root, directory=True)
+        raw = _read(root / MANIFEST, 8 * 1024 * 1024)
+        _require(hashlib.sha256(raw).hexdigest() == self.pin, "Manifest SHA-256 mismatch")
+        meta = _object(raw)
+        files = meta.get("files")
+        _require(isinstance(files, dict) and 0 < len(files) <= 32768, "Invalid files map")
+        _require(MANIFEST not in files, "Manifest path cannot list itself")
+        self.files = {MANIFEST: self.pin}
+        self.files.update((name, _digest(pin)) for name, pin in files.items())
+        self.directories = _inventory(self.files)
+        _require(ENTRY in files, "Missing DCC Buddy web entry")
+        _check_service(meta, self.files)
+        self.web_pin = None
+        if "web" in meta:
+            web = meta["web"]
+            _require(isinstance(web, dict) and MARKER in files, "Missing web release marker")
+            self.web_pin = _digest(web.get("sha256"))
+
+    def _cache(self, relative, names):
+        folder = self.root / relative / CACHE
+        sources = {
+            name[:-3]
+            for name in names
+            if name.endswith(".py") and relative + "/" + name in self.files
+        }
+        _require(sources, "Unexpected cache directory: {}".format(folder))
+        _plain(folder, directory=True)
+        entries = []
+        for name in os.listdir(str(folder)):
+            match = BYTECODE.fullmatch(name)
+            _require(match and match.group(1) in sources, "Unmanaged cache file: " + name)
+            path = folder / name
+            size = _plain(path).st_size
+            # Check only the CPython 3.7+ header shape. Never unmarshal code.
+            with path.open("rb") as stream:
+                header = stream.read(16)
+            _require(
+                size > 16
+                and header[2:4] == b"\r\n"
+                and int.from_bytes(header[4:8], "little") in (0, 1, 3),
+                "Invalid bytecode cache header: " + name,
+            )
+            entries.append(path)
+        return entries
+
+    def verify(self, target=None, undo=None, changing=False):
+        """Hash the exact bytes copied. Never copy a cache or execute the payload."""
+        caches = {}
+        for relative, names in self.directories.items():
+            folder = self.root / relative
+            _plain(folder, directory=True)
+            actual = set(os.listdir(str(folder)))
+            if CACHE in actual and relative.split("/")[0] == "python":
+                caches[folder / CACHE] = self._cache(relative, names)
+                actual.remove(CACHE)
+            _check_names(folder, actual, names)
+            if target:
+                dest = target / relative
+                dest.mkdir(mode=0o700)
+                undo.callback(dest.rmdir)
+        for name, expected in self.files.items():
+            size = _transfer(self.root / name, expected, target / name if target else None, undo)
+            if name in (ENTRY, SERVICE):
+                _require(size, "Empty service or web entry: " + name)
+        if self.web_pin:
+            marker = _read(self.root / MARKER, 128).decode("ascii").strip()
+            _require(marker == self.web_pin, "Inconsistent web release marker")
+        if changing:
+            for name in self.directories:
+                _writable(self.root / name)
+            for name in self.files:
+                _writable(self.root / name)
+            for folder, entries in caches.items():
+                _writable(folder)
+                for path in entries:
+                    _writable(path)
+        return caches
+
+    def remove(self):
+        # Operate only on freshly verified names. Never recursively delete a tree.
+        _clear_caches(self.verify())
+        for name in self.files:
+            (self.root / name).unlink()
+        for relative in reversed(list(self.directories)):
+            (self.root / relative).rmdir()
+
+
+def _clear_caches(caches):
+    for folder, entries in caches.items():
+        for path in entries:
+            path.unlink()
+        folder.rmdir()
+
+
+def _writable(path):
+    _require(os.access(str(path), os.W_OK), "Refusing to change read-only path: {}".format(path))
+
+
+def _receipt(prefix, slots):
+    info = _plain(prefix, directory=True)
+    # Windows Python 3.7 reports the low 32 bits of the volume serial.
+    # Newer runtimes can report all 64 bits for the very same directory.
+    device = info.st_dev & 0xFFFFFFFF if os.name == "nt" else info.st_dev
+    record = {
+        "format": "dcc-buddy/1",
+        "prefix": str(prefix),
+        "directory": [device, info.st_ino],
+        "current": slots["current"],
+        "previous": slots.get("previous"),
+    }
+    return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("ascii")
+
+
+def _owned(prefix, locked=False):
+    names = set(os.listdir(str(prefix)))
+    _require(RECEIPT in names, "Refusing a directory without a DCC Buddy receipt")
+    _require(locked or WORK not in names, "Busy or interrupted DCC Buddy transaction")
+    raw = _read(prefix / RECEIPT, 64 * 1024)
+    receipt = _object(raw)
+    slots = {"current": _digest(receipt.get("current"))}
+    if receipt.get("previous") is not None:
+        slots["previous"] = _digest(receipt["previous"])
+        _require(slots["previous"] != slots["current"], "Duplicate release in receipt")
+    _require(raw == _receipt(prefix, slots), "Changed or misplaced DCC Buddy receipt")
+    _check_names(prefix, names, set(slots) | {RECEIPT} | ({WORK} if locked else set()))
+    for name in slots:
+        _plain(prefix / name, directory=True)
+    return slots
+
+
+def _verify_slots(prefix, slots, changing=False):
+    if changing:
+        _require(_owned(prefix, locked=True) == slots, "Installation changed")
+        _writable(prefix / RECEIPT)
+    caches = {
+        name: Package(prefix / name, pin).verify(changing=changing) for name, pin in slots.items()
+    }
+    _require(_owned(prefix, locked=changing) == slots, "Installation changed during verification")
+    return caches
+
+
+def _move(source, target, undo):
+    _plain(source, directory=True)
+    _require(not os.path.lexists(str(target)), "Refusing to replace {}".format(target))
+    source.rename(target)
+    undo.callback(target.rename, source)
+
+
+def _switch(prefix, slots, package):
+    """Publish with same-volume renames. Replace the receipt last."""
+    work = prefix / WORK
+    current, previous = prefix / "current", prefix / "previous"
+    retired = None
+    with ExitStack() as undo:
+        if not slots:
+            prefix.mkdir(mode=0o700)
+            undo.callback(prefix.rmdir)
+        work.mkdir(mode=0o700)
+        undo.callback(work.rmdir)
+        if package:
+            staged = work / "new"
+            package.verify(staged, undo)
+            Package(staged, package.pin).verify()
+        # Staging may be slow. Verify the existing tree immediately before
+        # moving it, while holding the exclusive transaction directory.
+        if slots:
+            caches = _verify_slots(prefix, slots, changing=True)
+        else:
+            _check_names(prefix, set(os.listdir(str(prefix))), {WORK})
+        if package:
+            updated = {"current": package.pin}
+            if "previous" in slots:
+                _move(previous, work / "retired", undo)
+                retired = slots["previous"]
+            if slots:
+                _move(current, previous, undo)
+                updated["previous"] = slots["current"]
+            _move(staged, current, undo)
+        else:
+            updated = {"current": slots["previous"], "previous": slots["current"]}
+            _clear_caches(caches["previous"])
+            _move(current, work / "swap", undo)
+            _move(previous, current, undo)
+            _move(work / "swap", previous, undo)
+        pending = work / RECEIPT
+        with pending.open("xb") as writer:
+            undo.callback(pending.unlink)
+            writer.write(_receipt(prefix, updated))
+        os.replace(str(pending), str(prefix / RECEIPT))
+        undo.pop_all()
+
+    if retired:
+        Package(work / "retired", retired).remove()
+    work.rmdir()
+    return updated
+
+
+def _uninstall(prefix, slots):
+    work = prefix / WORK
+    with ExitStack() as undo:
+        work.mkdir(mode=0o700)
+        undo.callback(work.rmdir)
+        _verify_slots(prefix, slots, changing=True)
+        for name in slots:
+            _move(prefix / name, work / name, undo)
+        undo.pop_all()
+    for name, pin in slots.items():
+        Package(work / name, pin).remove()
+    (prefix / RECEIPT).unlink()
+    work.rmdir()
+    prefix.rmdir()
+
+
+def _run(args):
+    installing = args.command == "install"
+    prefix, exists = _local_directory(args.prefix, allow_new=installing)
+    _private_prefix(prefix, exists)
+    slots = _owned(prefix) if exists else {}
+    package = None
+    if installing:
+        source, _ = _local_directory(args.source)
+        _require(
+            prefix != source and prefix not in source.parents and source not in prefix.parents,
+            "Source and prefix must not overlap",
+        )
+        package = Package(source, args.manifest_sha256)
+    elif args.command == "doctor" and args.manifest_sha256 is not None:
+        _require(_digest(args.manifest_sha256) == slots["current"], "Unexpected active manifest")
+
+    if args.command == "doctor":
+        caches = _verify_slots(prefix, slots)
+        action = "healthy"
+    elif args.command == "uninstall":
+        _uninstall(prefix, slots)
+        action, slots = "uninstalled", {}
+    elif args.command == "rollback":
+        _require("previous" in slots, "No previous DCC Buddy installation")
+        slots = _switch(prefix, slots, None)
+        action = "rolled_back"
+    elif package.pin == slots.get("current"):
+        package.verify()
+        _verify_slots(prefix, slots)
+        action = "unchanged"
+    else:
+        action = "upgraded" if slots else "installed"
+        slots = _switch(prefix, slots, package)
+
+    result = {
+        "action": action,
+        "prefix": str(prefix),
+        "current": slots.get("current"),
+        "previous": slots.get("previous"),
+    }
+    if args.command == "doctor":
+        result["cache_files"] = sum(
+            len(items) for slot in caches.values() for items in slot.values()
+        )
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, description in (
+        ("install", "Install or upgrade an extracted, pinned release"),
+        ("doctor", "Check the receipt and both releases without writing"),
+        ("rollback", "Exchange the active and previous releases"),
+        ("uninstall", "Remove a verified private installation"),
+    ):
+        command = commands.add_parser(name, help=description, allow_abbrev=False)
+        command.add_argument("--prefix", required=True, help="Private DCC Buddy directory")
+        if name == "install":
+            command.add_argument("--source", required=True, help="Extracted DCC-Buddy directory")
+        if name in ("install", "doctor"):
+            command.add_argument(
+                "--manifest-sha256",
+                required=name == "install",
+                help="Trusted SHA-256 of the exact manifest.json bytes",
+            )
+    args = parser.parse_args(argv)
+    try:
+        print(json.dumps(_run(args), sort_keys=True))
+    except (OSError, ValueError, RecursionError) as error:
+        print("DCC Buddy: {}".format(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

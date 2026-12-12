@@ -1,0 +1,227 @@
+"""Narrow native bridge from the reviewed bundle to one bound transport."""
+
+import json
+import logging
+import secrets
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+from .context import SUPPORTED_HOSTS, canonical_id
+
+_FIELDS = {
+    "read": (),
+    "openSession": ("sessionId",),
+    "createSession": ("agentId",),
+    "send": ("sessionId", "text"),
+    "cancel": ("sessionId", "runKey"),
+}
+_LOG = logging.getLogger(__name__)
+
+_BOOTSTRAP = """
+(async () => {
+  const entry = ENTRY;
+  if (window.location.href !== entry) return;
+  if (!window.auroraviewAssetBaseUrl && document.readyState === 'loading') return;
+  const api = window.auroraview;
+  if (!api) return;
+  const nonce = NONCE;
+  const root = document.getElementById('root');
+  if (!root) return;
+  const mountKey = Symbol.for('dcc-mcp.dcc-buddy.mounting');
+  if (window[mountKey]) return;
+  window[mountKey] = true;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const invoke = async intent => {
+    if (window.location.href !== entry) throw new Error('Assistant document changed');
+    const ticket = await api.call('assistant.submit', {intent, nonce});
+    if (!ticket) throw new Error('Assistant session is unavailable');
+    for (let attempt = 0; attempt < 650; attempt++) {
+      if (window.location.href !== entry) throw new Error('Assistant document changed');
+      const reply = await api.call('assistant.collect', {ticket, nonce});
+      if (reply.status === 'ok') return reply.value;
+      if (reply.status !== 'pending') throw new Error('Assistant request failed');
+      await sleep(100);
+    }
+    throw new Error('Assistant request timed out');
+  };
+  try {
+    const bundle = import(new URL('./host.js', ASSET_BASE).href);
+    const packaged = window.auroraviewAssetBaseUrl;
+    const load = packaged ? Promise.race([bundle, sleep(15000).then(() => {
+      throw new Error('Assistant asset load timed out');
+    })]) : bundle;
+    const {mountHostAssistant} = await load;
+    if (packaged) root.textContent = '助手 · 正在连接 Desktop';
+    const handshake = api.call('assistant.ready', {nonce});
+    const connected = await (packaged ? Promise.race([handshake, sleep(10000).then(() => false)])
+      : handshake);
+    if (window.location.href !== entry || !connected) {
+      throw new Error('The native Assistant is not ready');
+    }
+    const unmount = mountHostAssistant(root, INSTANCE, {
+      read: () => invoke({type: 'read'}),
+      dispatch: intent => invoke(intent),
+    }, {surface: HOST_SURFACE});
+    window.addEventListener('pagehide', unmount, {once: true});
+  } catch (error) {
+    delete window[mountKey];
+    if (window.auroraviewAssetBaseUrl) root.textContent = '助手界面加载失败，请重新打开面板。';
+    console.warn('DCC Assistant could not mount the native connection', error.name);
+  }
+})().catch(() => {});
+"""
+
+
+class WebBridge:
+    """Keep bounded transport work off the host UI thread and release it on close."""
+
+    def __init__(self, view, url, instance_id, transport, read_context, host_surface):
+        self._view = view
+        self._url = url
+        self._instance_id = canonical_id(instance_id)
+        if (
+            not self._instance_id
+            or host_surface not in SUPPORTED_HOSTS
+            or not callable(read_context)
+        ):
+            raise ValueError("Expected a registered host and a current context reader")
+        self._transport = transport
+        self._read_context = read_context
+        self._host_surface = host_surface
+        self._requests = {}
+        self._lock = threading.Lock()
+        self._closed = False
+        self._ready = False
+        self._nonce = secrets.token_hex(32)
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dcc-buddy")
+
+    def install(self):
+        self._view.bind_call("assistant.ready", self.ready)
+        self._view.bind_call("assistant.submit", self.submit)
+        self._view.bind_call("assistant.collect", self.collect)
+        self._view.loadStarted.connect(self._reset)
+        self.bootstrap()
+
+    def bootstrap(self):
+        if not self._closed and not self._ready and self._can_challenge():
+            self._view.eval_js(self.bootstrap_script())
+
+    def bootstrap_script(self, packaged_document=False):
+        """Compose the startup script for the native host's fenced document."""
+        return (
+            _BOOTSTRAP.replace(
+                "ENTRY", "window.location.href" if packaged_document else json.dumps(self._url)
+            )
+            .replace(
+                "ASSET_BASE",
+                "window.auroraviewAssetBaseUrl" if packaged_document else "document.baseURI",
+            )
+            .replace("INSTANCE", json.dumps(self._instance_id))
+            .replace("NONCE", json.dumps(self._nonce))
+            .replace("HOST_SURFACE", json.dumps(self._host_surface))
+        )
+
+    def _reset(self):
+        with self._lock:
+            self._ready = False
+            self._nonce = secrets.token_hex(32)
+            for request in self._requests.values():
+                request.cancel()
+            self._requests.clear()
+
+    def _same_registration(self):
+        context = self._read_context()
+        return context.dcc == self._host_surface and context.instance_id == self._instance_id
+
+    def ready(self, nonce):
+        with self._lock:
+            if (
+                self._closed
+                or not self._can_challenge()
+                or not self._matches_nonce(nonce)
+                or not self._same_registration()
+            ):
+                return False
+            self._ready = True
+        _LOG.debug("Verified the Assistant document for the current host registration.")
+        return True
+
+    def _can_challenge(self):
+        # Some Qt builds omit the URL of custom-protocol pages. The native
+        # script issues the nonce only inside the exact reviewed document.
+        return not self._view.is_loading and self._view.current_url in ("", self._url)
+
+    def _matches_nonce(self, nonce):
+        return (
+            isinstance(nonce, str)
+            and nonce.isascii()
+            and len(nonce) == len(self._nonce)
+            and secrets.compare_digest(nonce, self._nonce)
+        )
+
+    def _authorized_view(self, nonce):
+        return (
+            not self._closed
+            and self._ready
+            and self._can_challenge()
+            and self._matches_nonce(nonce)
+        )
+
+    def submit(self, intent, nonce):
+        if not isinstance(intent, dict):
+            return None
+        operation = intent.get("type")
+        if not isinstance(operation, str) or operation not in _FIELDS:
+            return None
+        fields = _FIELDS[operation]
+        accepted = {"type", *fields}
+        if operation == "send" and "context" in intent:
+            context = intent["context"]
+            if not isinstance(context, dict) or len(json.dumps(context)) > 1600 * 1024:
+                return None
+            accepted.add("context")
+        if intent.keys() != accepted:
+            return None
+        if any(not isinstance(intent[key], str) or not intent[key] for key in fields):
+            return None
+        if any(len(intent[key]) > (32768 if key == "text" else 256) for key in fields):
+            return None
+        with self._lock:
+            if len(self._requests) >= 4 or not self._authorized_view(nonce):
+                return None
+            if not self._same_registration():
+                return None
+            ticket = uuid4().hex
+            self._requests[ticket] = self._worker.submit(self._transport.call, dict(intent))
+            return ticket
+
+    def collect(self, ticket, nonce):
+        if not isinstance(ticket, str):
+            return {"status": "failed"}
+        with self._lock:
+            if not self._authorized_view(nonce):
+                return {"status": "failed"}
+            request = self._requests.get(ticket)
+            if request is None:
+                return {"status": "failed"}
+            if not request.done():
+                return {"status": "pending"}
+            del self._requests[ticket]
+        if self._same_registration():
+            try:
+                return {"status": "ok", "value": request.result()}
+            except Exception:
+                pass
+        return {"status": "failed"}
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for request in self._requests.values():
+                request.cancel()
+            self._requests.clear()
+            self._worker.submit(self._transport.close)
+        self._worker.shutdown(wait=False)
