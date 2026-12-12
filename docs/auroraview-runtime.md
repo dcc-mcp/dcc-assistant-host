@@ -1,8 +1,8 @@
 # Stage AuroraView for Maya and 3ds Max on Windows x64
 
-The private runtime `0.5.17+buddy.158709df90e5` combines the official
+The private runtime `0.5.17+buddy.623765c8d3b1` combines the official
 [AuroraView 0.5.17 wheel](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.17)
-with seven reviewed Python files from [PR #580](https://github.com/try-auroraview/auroraview/pull/580)
+with eight reviewed Python files from [PR #580](https://github.com/try-auroraview/auroraview/pull/580)
 and [PR #582](https://github.com/try-auroraview/auroraview/pull/582).
 The native extension still reports `0.5.17`. This is a local test deployment.
 No replacement wheel is built or published.
@@ -23,8 +23,8 @@ transferring the clone and wheels to the offline builder.
 
 - The [release commit](https://github.com/try-auroraview/auroraview/commit/c3f4ba27d00fe8b64735c0da7708ede5ec54e3fd)
   is `c3f4ba27d00fe8b64735c0da7708ede5ec54e3fd`.
-- The [pinned integration commit](https://github.com/try-auroraview/auroraview/commit/158709df90e5080764cf5b7c84d0f21039224310)
-  is `158709df90e5080764cf5b7c84d0f21039224310`. It combines Qt child initialization, IPC-only dispatch, visibility-aware geometry and Houdini owner-thread delivery.
+- The [pinned integration commit](https://github.com/try-auroraview/auroraview/commit/623765c8d3b135501670a27f0909ce4db2c5c24e)
+  is `623765c8d3b135501670a27f0909ce4db2c5c24e`. It combines Qt child initialization, IPC-only dispatch, visibility-aware geometry, reduced hidden-tab IPC wakeups and Houdini owner-thread delivery.
 
 | Host CPython | Official Win64 release wheel | SHA-256 |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ If the branch has moved, retain the pinned commit above in the transferred clone
 ```powershell
 git clone --no-checkout https://github.com/try-auroraview/auroraview.git .\sources\auroraview
 git -C .\sources\auroraview fetch --no-auto-maintenance origin refs/heads/task/buddy-qt-compatibility:refs/heads/av-buddy
-git -C .\sources\auroraview cat-file -t 158709df90e5080764cf5b7c84d0f21039224310
+git -C .\sources\auroraview cat-file -t 623765c8d3b135501670a27f0909ce4db2c5c24e
 gh release download auroraview-v0.5.17 --repo try-auroraview/auroraview --pattern 'auroraview-0.5.17-*-win_amd64.whl' --dir .\wheelhouse
 ```
 
@@ -69,7 +69,7 @@ links and unexpected directories. Keep other writers out of the staging parent.
 Discard an incomplete operation only after checking directory ownership.
 
 The builder checks the archive and native SHA-256, wheel layout, ABI tag,
-AMD64 PE header, RECORD hashes, license and Git object digests. The seven
+AMD64 PE header, RECORD hashes, license and Git object digests. The eight
 release files must match the wheel byte for byte. The replacement list covers adapter registration, the Qt controller, lifecycle, embedding, event processing, the Windows backend and the Houdini thread dispatcher. The active
 `.dist-info` retains the dependency declarations and license, uses the local
 version and has a new RECORD. `upstream/` preserves the original metadata and

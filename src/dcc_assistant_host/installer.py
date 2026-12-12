@@ -501,6 +501,19 @@ def _owned(prefix, locked=False):
     return slots
 
 
+def verified_current(prefix, manifest_sha256=None):
+    """Return the installed package only after receipt and all file checks."""
+    path, exists = _local_directory(prefix)
+    _private_prefix(path, exists)
+    slots = _owned(path)
+    if manifest_sha256 is not None:
+        _require(_digest(manifest_sha256) == slots["current"], "Unexpected active manifest")
+    package = Package(path / "current", slots["current"])
+    package.verify()
+    _require(_owned(path) == slots, "Installation changed during inspection")
+    return package
+
+
 def _verify_slots(prefix, slots, changing=False):
     if changing:
         _require(_owned(prefix, locked=True) == slots, "Installation changed")

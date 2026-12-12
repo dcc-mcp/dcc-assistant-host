@@ -85,6 +85,35 @@ class AutomaticReconnectTests(unittest.TestCase):
         _, second = desktop.desktop_endpoint(with_identity=True)
         self.assertNotEqual(first, second)
 
+    def test_profile_defaults_are_refreshed_without_changing_session_or_rights(self):
+        self.connect(session=OLD_SESSION)
+        original = {
+            "version": 1,
+            "theme": "dark",
+            "chatFont": "codex-sans",
+            "reasoningDisplayMode": "minimal",
+            "dictationLocale": "en-US",
+        }
+        changed = dict(original, theme="light", chatFont="crisp-medium", dictationLocale="zh-CN")
+        for prefs, expected in (
+            (dict(original, permissionMode="auto", private="hidden"), original),
+            (changed, changed),
+            (dict(changed, version=True), None),
+            (dict(changed, theme="unknown"), None),
+            (dict(changed, chatFont="custom"), None),
+            (dict(changed, reasoningDisplayMode="private"), None),
+            (dict(changed, dictationLocale=[]), None),
+            (None, None),
+        ):
+            with self.subTest(prefs=prefs), patch.object(
+                self.host, "_post", return_value=dict(base_snapshot(OLD_SESSION), preferences=prefs)
+            ):
+                view = self.host.call({"type": "read"})
+                self.assertEqual(view.get("preferences"), expected)
+                self.assertEqual(view["sessionId"], OLD_SESSION)
+                self.assertNotIn("permissionMode", view)
+                self.assertNotIn("dictation", view)
+
     def test_generation_change_rebootstraps_and_marks_old_session(self):
         self.connect(session=OLD_SESSION)
         self.host._workspace = {"supported": True, "selected": {"id": NEW_SESSION, "label": "x"}}

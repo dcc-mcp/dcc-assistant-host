@@ -317,7 +317,7 @@ def main():
     parser.add_argument("--archive", type=Path, help="Existing reviewed web ZIP")
     parser.add_argument(
         "--web-version",
-        choices=("0.1.0", "0.1.1", "0.1.3", "0.1.4", "0.1.5"),
+        choices=("0.1.0", "0.1.1", "0.1.3", "0.1.4", "0.1.5", "0.1.6"),
         help="Locked web release (default: 0.1.0, or the exact --archive filename)",
     )
     parser.add_argument(

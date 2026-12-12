@@ -34,6 +34,10 @@ UNIFIED = bundle.Release(
 UNIFIED_SIZE = 19_657_328
 UNIFIED_MEMBERS = 110
 UNIFIED_EXPANDED = 20_729_031
+LINKED = bundle.Release("0.1.6", "95dbde75099682510d2cd11c6620d0e7527b91401cb42843efcd708fbd710f6a")
+LINKED_SIZE = 19_658_046
+LINKED_MEMBERS = 110
+LINKED_EXPANDED = 20_731_011
 _DEVICE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
 
 
@@ -113,6 +117,11 @@ def _build_unified_files(archive):
     return _verified_files(archive, UNIFIED, UNIFIED_SIZE, UNIFIED_MEMBERS, UNIFIED_EXPANDED)
 
 
+def _build_linked_files(archive):
+    """Authenticate the shared Desktop preference and streaming release."""
+    return _verified_files(archive, LINKED, LINKED_SIZE, LINKED_MEMBERS, LINKED_EXPANDED)
+
+
 def read_pinned(archive, release):
     """Require both the installed release and its verified asset inventory."""
     if release is not bundle.PIN or type(release) is not bundle.Release:
@@ -123,6 +132,8 @@ def read_pinned(archive, release):
         files = _build_stream_files(archive)
     elif release == WORKSPACE:
         files = _build_workspace_files(archive)
+    elif release == LINKED:
+        files = _build_linked_files(archive)
     elif release == UNIFIED:
         files = _build_unified_files(archive)
     else:

@@ -48,7 +48,7 @@ Maya preferences. Leave the original plug-in and installation untouched.
 
 The kit includes the host packages named in `manifest.json`. Use one mode per launch. No administrator, system PATH edit, firewall change or public listener is required.
 
-- Start a compatible DCC-MCP Desktop with `DCC_BUDDY_EMBEDDED_ASSISTANT=1` and choose `Desktop`.
+- Choose `Desktop` and start the matching Windows client. For older compatible builds and isolated test clients set `DCC_BUDDY_EMBEDDED_ASSISTANT=1` before launch. Use `0` to disable the listener.
 - Choose `Standalone` for a kit that contains the DCC Buddy service. This starts the local service on the first panel read without opening the Desktop main window.
 
 Install the DCC's matching DCC-MCP adapter, local Gateway, AuroraView runtime and host adapter where required. Configure a signed-in Claude Code command on the PATH of the service. Set the same per-user `CUEMESH_HOME` and `DCC_MCP_GATEWAY_PORT` on the service and host. The Gateway default is 9765. A service-free kit requires the Desktop option.
@@ -78,9 +78,37 @@ root = Path(os.environ["LOCALAPPDATA"]) / "DCC-Buddy" / "current"
 runpy.run_path(str(root / "launch" / "open_maya.py"))
 ```
 
+## Inspect an installation
+
+Use the release's trusted installer and run `doctor` before invoking installed scripts.
+From the release checkout, supply the absolute path of the installed `current` slot.
+The release's external manifest SHA-256 pins the active slot. Repeat `--module-root`
+for each additional directory that will be on the host's Python path.
+
+```powershell
+$kit = Join-Path $env:LOCALAPPDATA 'DCC-Buddy\current'
+python -I -S -B tools/check_environment.py --kit $kit --host maya --mode desktop --manifest-sha256 $manifestSha256 --module-root $mayaPython --module-root $auroraPython
+```
+
+The kit includes the same checker at `launch/check_environment.py`. It verifies
+the receipt, installed files, web marker, service and host entry points. The
+report lists available, missing or unknown dependencies, checks the Win64
+extension headers and parses the local discovery file without connecting.
+A standalone service is available on demand. The check does not load a native
+module, open a DCC, validate a license or sign in to the model provider.
+A healthy result still needs an in-host read against the intended scene.
+
 ## Using the unified composer
 
-For web 0.1.5 and a matching broker, the project picker appears in Code mode
+From web 0.1.6, the workbench supplies the chat font, public activity visibility,
+fallback theme and preferred dictation language. Explicit host themes and local
+input policy have priority. A saved preference cannot unlock speech, attach files
+or switch another editor into Code mode. The model choice is read from the
+local CueMesh agent. Keep both processes on the same `CUEMESH_HOME`.
+When a standalone broker idles out, a running Desktop takes over discovery.
+The host checks the same process and registration before granting a new session.
+
+For web 0.1.5 or later and a matching broker, the project picker appears in Code mode
 after selecting a conversation. Start without a folder or choose one with the
 native picker. The project remains local to this session. Only a small list of
 permitted entry names accompanies a Code turn. Selecting a project does not

@@ -189,7 +189,12 @@ def web_release(archive, web_sha256=None):
         return pin
     if pin == motion_archive.MOTION:
         raise ValueError("Motion preview requires its exact reviewed web archive")
-    for candidate in (motion_archive.STREAM, motion_archive.WORKSPACE, motion_archive.UNIFIED):
+    for candidate in (
+        motion_archive.STREAM,
+        motion_archive.WORKSPACE,
+        motion_archive.UNIFIED,
+        motion_archive.LINKED,
+    ):
         if archive.name == candidate.filename:
             if web_sha256 != candidate.sha256:
                 raise ValueError(
@@ -323,6 +328,7 @@ def _package(wheels, archive, service, service_sha256, service_licenses, web_sha
     files["integration-lock.json"] = read(ROOT / "integration-lock.json")
     files["launch/environment.ps1"] = read(ROOT / "launch/environment.ps1")
     files["launch/entry.py"] = read(ROOT / "launch/entry.py")
+    files["launch/check_environment.py"] = read(ROOT / "tools/check_environment.py")
     for host in hosts:
         files["launch/open_" + host + ".py"] = (
             "from pathlib import Path\nimport runpy\n\n"

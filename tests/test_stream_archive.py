@@ -211,7 +211,7 @@ class ExactPinBoundaryTests(unittest.TestCase):
 
     def test_released_sources_are_locked_together_with_compatible_unreal(self):
         locks = json.loads(build_workspace.LOCK.read_bytes())
-        for expected in (motion.STREAM, motion.WORKSPACE, motion.UNIFIED):
+        for expected in (motion.STREAM, motion.WORKSPACE, motion.UNIFIED, motion.LINKED):
             web, release, packages = build_workspace._locked_inputs(
                 locks, None, expected.version, None
             )
@@ -229,18 +229,39 @@ class ExactPinBoundaryTests(unittest.TestCase):
         "unified ZIP is not configured",
     )
     def test_unified_release_validates_the_exact_zip_and_installation(self):
-        archive = Path(os.environ["DCC_BUDDY_TEST_UNIFIED_ARCHIVE"])
-        release = build_kit.web_release(archive, motion.UNIFIED.sha256)
-        self.assertIs(release, motion.UNIFIED)
+        self.assert_pinned_release(
+            Path(os.environ["DCC_BUDDY_TEST_UNIFIED_ARCHIVE"]),
+            motion.UNIFIED,
+            motion.UNIFIED_SIZE,
+            motion.UNIFIED_MEMBERS,
+            motion.UNIFIED_EXPANDED,
+        )
+
+    @unittest.skipUnless(
+        Path(os.environ.get("DCC_BUDDY_TEST_LINKED_ARCHIVE", "")).is_file(),
+        "linked ZIP is not configured",
+    )
+    def test_linked_release_validates_the_exact_zip_and_installation(self):
+        self.assert_pinned_release(
+            Path(os.environ["DCC_BUDDY_TEST_LINKED_ARCHIVE"]),
+            motion.LINKED,
+            motion.LINKED_SIZE,
+            motion.LINKED_MEMBERS,
+            motion.LINKED_EXPANDED,
+        )
+
+    def assert_pinned_release(self, archive, expected, size, members, expanded):
+        release = build_kit.web_release(archive, expected.sha256)
+        self.assertIs(release, expected)
         with self.assertRaises(ValueError):
             build_kit.web_release(archive, motion.WORKSPACE.sha256)
         files, raw, digests = build_kit._web_payload(archive, release)
-        self.assertEqual(len(raw), motion.UNIFIED_SIZE)
-        self.assertEqual(len(files), motion.UNIFIED_MEMBERS + 1)
-        self.assertEqual(len(digests), motion.UNIFIED_MEMBERS)
+        self.assertEqual(len(raw), size)
+        self.assertEqual(len(files), members + 1)
+        self.assertEqual(len(digests), members)
         with patch.multiple(bundle, PIN=release, _ASSETS=digests):
             checked = motion.read_pinned(archive, bundle.PIN)
-            self.assertEqual(sum(map(len, checked.values())), motion.UNIFIED_EXPANDED)
+            self.assertEqual(sum(map(len, checked.values())), expanded)
             with patch.object(bundle, "_ASSETS", {}), self.assertRaisesRegex(
                 ValueError, "per-file"
             ):

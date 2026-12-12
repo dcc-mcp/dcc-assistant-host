@@ -44,6 +44,7 @@ def stage(archive, destination, pin):
     limit = min(MAX_BYTES, 8 * 1024 * 1024)
     editions = (
         (motion_archive.MOTION, motion_archive.SIZE, None),
+        (motion_archive.LINKED, motion_archive.LINKED_SIZE, motion_archive._build_linked_files),
         (motion_archive.UNIFIED, motion_archive.UNIFIED_SIZE, motion_archive._build_unified_files),
         (motion_archive.STREAM, motion_archive.STREAM_SIZE, motion_archive._build_stream_files),
         (

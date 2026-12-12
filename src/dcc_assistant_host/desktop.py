@@ -437,6 +437,31 @@ def _dictation(value, session, recording):
     return result
 
 
+def _display_preferences(value):
+    """Project only the workbench's display choices, never the settings store."""
+    if (
+        not isinstance(value, dict)
+        or type(value.get("version")) is not int
+        or value["version"] != 1
+    ):
+        return None
+    prefs = {"version": 1}
+    for field, allowed in (
+        ("theme", ("dark", "light")),
+        ("chatFont", ("codex-sans", "antigravity-sans", "crisp-medium")),
+        ("reasoningDisplayMode", ("hidden", "minimal", "steps_only", "expanded")),
+    ):
+        if value.get(field) not in allowed:
+            return None
+        prefs[field] = value[field]
+    if "dictationLocale" in value:
+        language = value["dictationLocale"]
+        if not isinstance(language, str) or language not in _DICTATION_LANGUAGES:
+            return None
+        prefs["dictationLocale"] = language
+    return prefs
+
+
 def _dictation_capability(value):
     """Expose just the installed, supported recognizers. A single locale is valid."""
     if not isinstance(value, dict) or value.get("supported") is not True:
@@ -752,6 +777,9 @@ class DesktopSession:
         self._workspace = _workspace(snapshot.get("workspace"))
         if self._workspace is not None:
             view["workspace"] = self._workspace
+        preferences = _display_preferences(snapshot.get("preferences"))
+        if preferences is not None:
+            view["preferences"] = preferences
         self._dictation = _dictation_capability(snapshot.get("dictation"))
         if self._dictation is not None:
             view["dictation"] = self._dictation

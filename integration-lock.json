@@ -62,6 +62,23 @@
           "revision": "617e32985cb258ef7806518c9909d54dc3dc7e78"
         }
       }
+    },
+    "0.1.6": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "a1bf4826215e74453cb910d7b28e107fa526dbbd",
+        "sha256": "95dbde75099682510d2cd11c6620d0e7527b91401cb42843efcd708fbd710f6a"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "906587f29680d1e08f259e11b68dcfcce383bd24"
+        },
+        "maya-assistant": {
+          "repo": "dcc-mcp/maya-assistant",
+          "revision": "617e32985cb258ef7806518c9909d54dc3dc7e78"
+        }
+      }
     }
   },
   "packages": {
@@ -105,7 +122,7 @@
   "native": {
     "desktop": {
       "repo": "dcc-mcp/dcc-mcp-desktop",
-      "revision": "6c85f40624915faabfec8fbf1f471fe27491daa6"
+      "revision": "82625f3c298b0d202833bfe25c9697eada8b8050"
     },
     "maya-adapter": {
       "repo": "dcc-mcp/dcc-mcp-maya",
@@ -138,7 +155,7 @@
     },
     "auroraview-qt": {
       "repo": "try-auroraview/auroraview",
-      "revision": "158709df90e5080764cf5b7c84d0f21039224310"
+      "revision": "623765c8d3b135501670a27f0909ce4db2c5c24e"
     },
     "auroraview-ffi": {
       "repo": "try-auroraview/auroraview",

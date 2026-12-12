@@ -23,7 +23,7 @@ finally:
 
 REPO = "https://github.com/try-auroraview/auroraview"
 RELEASE = "c3f4ba27d00fe8b64735c0da7708ede5ec54e3fd"
-PR = "158709df90e5080764cf5b7c84d0f21039224310"
+PR = "623765c8d3b135501670a27f0909ce4db2c5c24e"
 VERSION = "0.5.17"
 LOCAL = VERSION + "+buddy." + PR[:12]
 FORMAT = "private-auroraview-runtime-v1"
@@ -44,13 +44,13 @@ WHEELS = {
 # Exact allowlist of sorted, NUL-delimited paths shared by the two release wheels.
 LAYOUT = "47e4cb50c49285e4b9481c739e2d4665518a67e74c0688abb36e6c93c28e66a4"
 RELEASE_SHA = "c93f3a398fc67d53ecab0ed1873aee20647f77512a0fbf0fc7cef9d17d1eab23"
-PR_SHA = "402d58d580c6a4a2682dc8333dbd2d03994f34dcdbbe697574a94c1c076604d1"
+PR_SHA = "7d9604ebb9536f11f34a9ee2729f711a8b26436d727e11fe00b189d06418e5e4"
 PATCH = {
     "auroraview/adapter/__init__.py": (
         "df8f4b0355e36fa8858b1eaa4c09d39c1db17ebf0ae41c018123fb1b0046331b"
     ),
     "auroraview/integration/qt/_core.py": (
-        "8728890d0d5d108adac7c8b1a608b186e4edbdc3fbf87eaa40f16cfbf5c618e2"
+        "88edcb01af5bea47922fbed91df483097eafe964b44c71c98ad9fb8e84e2ad47"
     ),
     "auroraview/integration/qt/embedding.py": (
         "648645146049fc03e11552987a632658f7b04d0740a9e62c13fff4293d958a1e"
@@ -59,10 +59,13 @@ PATCH = {
         "bafdb422f36e27fb8e8a22bdc54f240ee05027700ab34e1cac225d009f4cd58a"
     ),
     "auroraview/integration/qt/lifecycle.py": (
-        "acb342b821659442aeea7bec852ed813ae14590c510c5e4491fe5b8e71ace044"
+        "d4beeeeda6958e7937e3d55563955a4f7550416befc1edcd3442751ed73835f5"
     ),
     "auroraview/integration/qt/platforms/win.py": (
         "b2abdac2affa3553901e24d3fc50def614119ffd21f8ca1ba3748394be3de67e"
+    ),
+    "auroraview/utils/event_timer.py": (
+        "530d5ded038561d108c8c28a7666af5a618f4d280d323b31287f676316997deb"
     ),
     "auroraview/utils/thread_dispatcher/backends/houdini.py": (
         "2216d9b8eee82b80abfcaee35c232d42410461dc90e9ff3f9cfced54407b30e0"

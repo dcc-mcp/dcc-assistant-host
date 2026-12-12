@@ -286,20 +286,26 @@ class WebBridge:
                 del self._leases[ticket]
 
     def submit(self, intent, nonce):
-        if not isinstance(intent, dict):
+        if type(intent) is not dict:
             return None
         operation = intent.get("type")
-        if not isinstance(operation, str) or operation not in _FIELDS:
+        if type(operation) is not str or operation not in _FIELDS:
             return None
         fields = _FIELDS[operation]
         accepted = {"type", *fields}
         if operation == "send" and "context" in intent:
             context = intent["context"]
-            if not isinstance(context, dict) or len(json.dumps(context)) > 1600 * 1024:
+            if type(context) is not dict:
+                return None
+            try:
+                context_size = len(json.dumps(context))
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                return None
+            if context_size > 1600 * 1024:
                 return None
             accepted.add("context")
         if operation == "send" and "mode" in intent:
-            if intent["mode"] not in ("simple", "coding"):
+            if type(intent["mode"]) is not str or intent["mode"] not in ("simple", "coding"):
                 return None
             accepted.add("mode")
         if operation == "progress" and "attempt" in intent:
@@ -308,14 +314,19 @@ class WebBridge:
             accepted.add("attempt")
         if operation == "dictation":
             action = intent.get("action")
-            if action not in ("start", "read", "finish", "cancel"):
+            if type(action) is not str or action not in ("start", "read", "finish", "cancel"):
                 return None
             if action == "start":
                 accepted.add("language")
-                if intent.get("language") not in ("zh-CN", "en-US"):
+                language = intent.get("language")
+                if type(language) is not str or language not in ("zh-CN", "en-US"):
                     return None
-            recording = intent.get("recordingId", "")
-            if len(recording) != 36 or not re.fullmatch(_DICTATION_UUID, recording):
+            recording = intent.get("recordingId")
+            if (
+                type(recording) is not str
+                or len(recording) != 36
+                or re.fullmatch(_DICTATION_UUID, recording) is None
+            ):
                 return None
         if intent.keys() != accepted:
             return None
