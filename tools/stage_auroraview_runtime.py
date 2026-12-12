@@ -154,7 +154,7 @@ def _publish(root, files, manifest):
     with ExitStack() as undo:
         for folder in sorted(directories, key=lambda p: len(p.parts)):
             dest = shared._local(root / folder)
-            dest.mkdir(mode=0o700)
+            shared._mkdir_private(dest)
             undo.callback(dest.rmdir)
         for name, data in [*sorted(files.items()), (shared.MANIFEST, manifest)]:
             dest = shared._local(root / name)

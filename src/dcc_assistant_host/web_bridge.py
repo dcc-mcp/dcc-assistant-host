@@ -7,7 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
-from .context import SUPPORTED_HOSTS, canonical_id
+from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _FIELDS = {
     "read": (),
@@ -40,6 +40,8 @@ _BOOTSTRAP = """
       if (window.location.href !== entry) throw new Error('Assistant document changed');
       const reply = await api.call('assistant.collect', {ticket, nonce});
       if (reply.status === 'ok') return reply.value;
+      if (reply.status === 'unconfirmed')
+        throw new Error('Handoff posted but not confirmed; check the receipt');
       if (reply.status !== 'pending') throw new Error('Assistant request failed');
       await sleep(100);
     }
@@ -211,6 +213,12 @@ class WebBridge:
         if self._same_registration():
             try:
                 return {"status": "ok", "value": request.result()}
+            except UnconfirmedHandoff:
+                # A posted handoff without a typed receipt is a distinct,
+                # sanitized outcome: do not retry automatically and do not
+                # leak the broker payload. The UI tells the user to check the
+                # receipt before deciding whether to resend.
+                return {"status": "unconfirmed"}
             except Exception:
                 pass
         return {"status": "failed"}

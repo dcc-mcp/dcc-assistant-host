@@ -24,11 +24,24 @@ The Python SDK supports Python 3.7+. Importing it never loads a DCC, Qt or Auror
 
 Both options require the local DCC-MCP Gateway, the appropriate host adapter and a configured local model provider. The host and service must share the same per-user `CUEMESH_HOME`. The Windows service verifies the loopback TCP peer, user, host type, PID and full registered UUID. Chat grants remain in native memory. The bridge exposes bounded read, open, create, send and cancel operations. Losing registration or changing the selected session invalidates delivery. The service only admits the supported read-only scene tools.
 
+## References and cross-instance handoffs
+
+Web 0.1.0 and 0.1.1 share the same local composer fields. A turn can reference up to eight other sessions for the selected agent, one advertised Skill and up to eight attachments. The broker advertises byte limits. Text arrives as UTF-8 `text/plain` with `encoding: "text"`. The SDK accepts at most 4096 bytes per text attachment and one PNG, JPEG or WebP image per ordinary turn.
+
+The [0.1.1 integration kit](docs/build.md#build-an-isolated-web-011-kit) can also use cross-instance handoffs when the broker returns integer `handoffVersion: 1` at bootstrap. Only that connection requests handoff metadata on snapshots. A missing or unsupported version keeps the local composer available.
+
+| Selection in the latest idle session | What the SDK sends |
+| --- | --- |
+| Another instance | Its opaque `handoffTargetId` and a note of at most 2048 UTF-8 bytes, sent verbatim. Session references, Skills and attachments must be empty. |
+| A received handoff | Its opaque `handoffId` with a local question, optionally one local Skill and text files. No session references or images. |
+
+The SDK checks the recipient UUID, host and PID. It accepts empty-note locators and legacy summaries, removes legacy note text from the web view and validates optional `clientId`, `contextId`, `recordId` and `kind` fields. Only the broker resolves the record and authorizes the operation. An outgoing delivery requires a `delivered` receipt with a complete handoff UUID and SHA-256. Check the receipt before manually retrying an uncertain delivery.
+
 ## Build and test
 
 See the [deployment kit build guide](docs/build.md) for the Desktop-connected and standalone variants.
 
-Run `vx just check` for the no-SDK unit and loopback protocol tests. To build a standalone SDK wheel with assets, run the following from a clean checkout with Python 3.11+ and the Python build frontend installed.
+Run `vx just check` for the no-SDK unit and in-memory HTTP protocol tests. To build a standalone SDK wheel with the default 0.1.0 assets, run the following from a clean checkout with Python 3.11+ and the Python build frontend installed.
 
 ```sh
 python tools/stage_web.py /path/to/dcc-assistant-web-0.1.0.zip
@@ -39,6 +52,6 @@ The offline staging tool requires SHA-256 `11b3018e1251218a355ab3ef6ded7e3ac9701
 
 ## Scope
 
-Session routing is tested independently from the licensed editors. The no-SDK recorder tests use a local HTTP server and never call a real model. Validate a deployment with a real read-only scene request and compare the receipt to the registering process before using it in production.
+Session routing tests use synthetic replies and an in-memory HTTP recorder without a listening socket, editor or model. Validate a deployment with a real read-only scene request and compare the receipt to the registering process before using it in production.
 
 [MIT license](LICENSE) · [Notices](NOTICE)

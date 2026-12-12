@@ -23,6 +23,27 @@ Use the same installer and a fresh trusted manifest for upgrades. Close the pane
 
 The selected source commits are in `integration-lock.json`. Follow [the Core guide for Maya](core-runtime.md) and [the AuroraView guide for Qt hosts](auroraview-runtime.md) if the deployed wheels predate those APIs. Prepare these dependencies outside the installed kit. See the [source repository](https://github.com/dcc-mcp/dcc-assistant-host) for the build tools.
 
+### Maya with a preloaded Core
+
+If Maya already imported an older Core, changing `PYTHONPATH` can leave
+that copy cached. Follow [Stage the private Maya adapter](core-runtime.md#stage-the-private-maya-adapter)
+in the SDK checkout or see `docs/core-runtime.md` in the extracted kit.
+Use the trusted Core manifest digest and the actual
+target CPython version. Keep the private module outside the DCC Buddy kit.
+
+1. Run `tools/stage_maya_adapter.py stage` with a new output directory for
+   each target. Maya 2022 with CPython 3.7 uses `python37`. CPython 3.10 uses
+   `python` with its own verified ABI3 Core.
+2. Save the returned `manifest_sha256` externally and run `verify` against
+   it before launch. Provision the compatible sidecar separately.
+3. In a fresh Maya test process load the **absolute plug-in path** returned
+   as `plugin`, ending in `plug-ins/dcc_mcp_maya_plugin.py`. Check that
+   both packages resolve under the returned `python_root` and the current
+   sidecar confirms a full instance UUID before opening DCC Buddy.
+
+The staging command never registers a plug-in, starts a service or changes
+Maya preferences. Leave the original plug-in and installation untouched.
+
 ## Connect a host
 
 The kit includes the host packages named in `manifest.json`. Use one mode per launch. No administrator, system PATH edit, firewall change or public listener is required.

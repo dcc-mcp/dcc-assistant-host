@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import build_kit  # noqa: E402
+import stage_web  # noqa: E402
 
 LOCK = ROOT / "integration-lock.json"
 KNOWN_HOSTS = sorted(item[0] for item in build_kit.HOSTS.values())
@@ -134,6 +135,7 @@ def _wheel(source, scratch, name):
         [
             sys.executable,
             "-I",
+            "-B",
             "-m",
             "build",
             "--wheel",
@@ -162,7 +164,10 @@ def _sdk_source(scratch):
     return destination
 
 
-def _web(source):
+def _web(source, release):
+    package = json.loads((source / "package.json").read_text(encoding="utf-8"))
+    if package.get("name") != "@dcc-mcp/dcc-assistant" or package.get("version") != release.version:
+        raise ValueError("Web source does not match the locked release")
     node, npm = shutil.which("node"), shutil.which("npm")
     if not node or not npm:
         raise ValueError("Install Node 24.11.1 with npm or provide the reviewed --archive")
@@ -193,7 +198,49 @@ def _web(source):
     _run([node, "node_modules/vite/bin/vite.js", "build"], cwd=source)
     for step in ("notices", "archive"):
         _run([node, "scripts/" + step + ".mjs"], cwd=source)
-    return source / "artifacts" / build_kit.bundle.PIN.filename
+    return source / "artifacts" / release.filename
+
+
+def _locked_inputs(locks, archive, web_version, web_sha256):
+    """Select the web source, archive pin and compatible host revisions as a unit."""
+    default = build_kit.bundle.PIN
+    if default is None or locks["schema"] != 1 or locks["web"]["sha256"] != default.sha256:
+        raise ValueError("Inconsistent frontend and source pins")
+
+    # Preserve older --archive invocations. An explicit version must match the filename.
+    if web_version is None:
+        web_version = default.version
+        if archive is not None:
+            match = re.fullmatch(r"dcc-assistant-web-([0-9]+\.[0-9]+\.[0-9]+)\.zip", archive.name)
+            if not match:
+                raise ValueError("Unsupported web archive name")
+            web_version = match.group(1)
+
+    web = locks["web"]
+    packages = locks["packages"]
+    if web_version != default.version:
+        variant = locks["web_variants"].get(web_version)
+        if not variant:
+            raise ValueError("No locked web release for version " + web_version)
+        web = variant["web"]
+        overrides = variant["packages"]
+        if "unreal-assistant" not in overrides or web["repo"] != locks["web"]["repo"]:
+            raise ValueError("Incomplete web and Unreal compatibility lock")
+        for name, record in overrides.items():
+            if name not in packages or _identity(record)[0] != packages[name]["repo"]:
+                raise ValueError("Unexpected package override in the web lock")
+        packages = {**packages, **overrides}
+
+    _identity(web)
+    filename = f"dcc-assistant-web-{web_version}.zip"
+    if archive is not None and archive.name != filename:
+        raise ValueError("Web archive name does not match --web-version")
+    release = build_kit.web_release(Path(filename), web["sha256"])
+    if web_sha256 is not None and (
+        not isinstance(web_sha256, str) or web_sha256.lower() != release.sha256
+    ):
+        raise ValueError("Cannot override the locked web SHA-256 for " + web_version)
+    return web, release, packages
 
 
 def selections(hosts, external_adapters):
@@ -219,25 +266,40 @@ def assemble(
     service_licenses=None,
     external_adapters=False,
     fetch=False,
+    web_sha256=None,
+    web_version=None,
 ):
     locks = json.loads(LOCK.read_text(encoding="utf-8"))
-    if locks["schema"] != 1 or locks["web"]["sha256"] != build_kit.bundle.PIN.sha256:
-        raise ValueError("Inconsistent frontend and source pins")
     if output.exists() or output.is_symlink():
         raise FileExistsError("Choose a new kit path")
+    if archive is None and web_sha256 is not None:
+        raise ValueError("--web-sha256 requires an explicit --archive")
+    web, release, records = _locked_inputs(locks, archive, web_version, web_sha256)
     if archive is None and not fetch:
         raise ValueError("Offline builds require --archive. Use --fetch to rebuild the web ZIP.")
+    packages = list(selections(host, external_adapters))
     with tempfile.TemporaryDirectory(prefix="buddy-build-") as staging:
         scratch = Path(staging)
         roots = [p.resolve() for p in source_root]
         if archive is None:
-            archive = _web(_source(locks["web"], scratch, roots, fetch))
-        packages = list(selections(host, external_adapters))
+            archive = _web(_source(web, scratch, roots, fetch), release)
+        # Fail before fetching hosts or running wheel backends. The kit builder
+        # rechecks the exact bytes at staging and pins each unpacked asset.
+        if build_kit.digest(build_kit.read(archive, stage_web.MAX_BYTES)) != release.sha256:
+            raise ValueError("Web archive SHA-256 mismatch for " + release.filename)
         wheels = [_wheel(_sdk_source(scratch), scratch, build_kit.SDK)]
         for name in packages:
-            source = _source(locks["packages"][name], scratch, roots, fetch)
+            source = _source(records[name], scratch, roots, fetch)
             wheels.append(_wheel(source, scratch, name))
-        return build_kit.build(wheels, archive, output, service, service_sha256, service_licenses)
+        return build_kit.build(
+            wheels,
+            archive,
+            output,
+            service,
+            service_sha256,
+            service_licenses,
+            web_sha256=release.sha256,
+        )
 
 
 def main():
@@ -252,6 +314,14 @@ def main():
         help="Parent of local clones. Repeat for additional parents.",
     )
     parser.add_argument("--archive", type=Path, help="Existing reviewed web ZIP")
+    parser.add_argument(
+        "--web-version",
+        choices=("0.1.0", "0.1.1"),
+        help="Locked web release (default: 0.1.0, or the exact --archive filename)",
+    )
+    parser.add_argument(
+        "--web-sha256", help="Optional assertion for --archive. Must match the locked SHA-256."
+    )
     parser.add_argument(
         "--fetch",
         action="store_true",

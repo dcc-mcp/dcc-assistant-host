@@ -41,6 +41,122 @@ def snapshot(folder):
 
 
 class TestInstaller(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows directory permissions")
+    def test_private_directories_grant_the_installer_user_even_when_owner_is_a_group(self):
+        import ctypes
+        import re
+        from ctypes import wintypes as win
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        security = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel.LocalFree.argtypes = [win.LPVOID]
+        kernel.LocalFree.restype = win.LPVOID
+        user = installer._windows_user_sid(kernel, security)
+        get = security.GetFileSecurityW
+        get.argtypes = [win.LPCWSTR, win.DWORD, win.LPVOID, win.DWORD, ctypes.POINTER(win.DWORD)]
+        convert = security.ConvertSecurityDescriptorToStringSecurityDescriptorW
+        convert.argtypes = [
+            win.LPVOID,
+            win.DWORD,
+            win.DWORD,
+            ctypes.POINTER(win.LPWSTR),
+            win.LPVOID,
+        ]
+        sid_to_string = security.ConvertStringSidToSidW
+        sid_to_string.argtypes = [win.LPCWSTR, ctypes.POINTER(win.LPVOID)]
+        sid_to_text = security.ConvertSidToStringSidW
+        sid_to_text.argtypes = [win.LPVOID, ctypes.POINTER(win.LPWSTR)]
+
+        def numeric_sid(token):
+            sid = win.LPVOID()
+            self.assertTrue(sid_to_string(token, ctypes.byref(sid)))
+            try:
+                text = win.LPWSTR()
+                self.assertTrue(sid_to_text(sid, ctypes.byref(text)))
+                try:
+                    return text.value
+                finally:
+                    kernel.LocalFree(text)
+            finally:
+                kernel.LocalFree(sid)
+
+        def canonical(acl):
+            # Windows renders well-known SIDs as SDDL aliases (e.g. LA for the
+            # local Administrator). Normalize every ACE trustee to its numeric
+            # SID so the assertion holds on both elevated and ordinary shells.
+            return re.sub(
+                r";([A-Za-z]{2,})\)",
+                lambda match: ";" + numeric_sid(match.group(1)) + ")",
+                acl,
+            )
+
+        def dacl(path):
+            size = win.DWORD()
+            get(str(path), 4, None, 0, ctypes.byref(size))
+            self.assertGreater(size.value, 0)
+            buf = ctypes.create_string_buffer(size.value)
+            self.assertTrue(get(str(path), 4, buf, size, ctypes.byref(size)))
+            out = win.LPWSTR()
+            self.assertTrue(convert(buf, 1, 4, ctypes.byref(out), None))
+            try:
+                return canonical(out.value)
+            finally:
+                kernel.LocalFree(out)
+
+        self.install(self.pin)
+        for folder in (
+            self.prefix,
+            self.current,
+            self.current / CORE,
+            (self.current / ENTRY).parent,
+        ):
+            acl = dacl(folder)
+            self.assertTrue(acl.startswith("D:P"), acl)
+            self.assertIn("(A;OICI;FA;;;{})".format(user), acl)
+            self.assertEqual(acl.count("(A;"), 3)
+            self.assertIn("(A;OICI;FA;;;S-1-5-18)", acl)
+            self.assertIn("(A;OICI;FA;;;S-1-5-32-544)", acl)
+        self.assertIn(user, dacl(self.current / ENTRY))
+        previous = dacl(self.current)
+        with self.assertRaises(FileExistsError):
+            installer._mkdir_private(self.current)
+        self.assertEqual(dacl(self.current), previous)
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory permissions")
+    def test_private_directory_requires_persistent_acls_before_creation(self):
+        import ctypes
+
+        real_windll = ctypes.WinDLL
+        real_kernel = real_windll("kernel32", use_last_error=True)
+
+        class NoAclWinDLL:
+            """A WinDLL factory whose kernel32 reports no persistent ACLs."""
+
+            def __new__(cls, name, *args, **kwargs):
+                if name.lower().startswith("kernel32"):
+                    return _NoAclKernel()
+                return real_windll(name, *args, **kwargs)
+
+        class _NoAclKernel:
+            def __getattr__(self, name):
+                return getattr(real_kernel, name)
+
+            @staticmethod
+            def GetVolumeInformationW(*_args):
+                # argtypes are not applied to a Python callable, so the output
+                # argument is still the raw byref object from the caller.
+                flags_out = _args[5]
+                target = getattr(flags_out, "_obj", flags_out)
+                target.value = 0x00000003
+                return 1
+
+        target = self.root / "no-acl-volume" / "private"
+        with patch.object(installer.ctypes, "WinDLL", NoAclWinDLL):
+            with self.assertRaisesRegex(ValueError, "persistent ACLs"):
+                installer._mkdir_private(target)
+        self.assertFalse(target.parent.exists())
+        self.assertFalse(target.exists())
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -212,6 +328,32 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(self.prefix.exists())
         self.assertTrue(self.manifest.is_file())
         self.cli("doctor", ok=False)
+        self.assertFalse(self.prefix.exists())
+
+    def test_switch_web_releases_with_independent_pins(self):
+        old = self.build("old", standalone=False)
+        self.install(old)
+        web = {"version": "0.1.1", "sha256": digest(b"new zip")}
+        self.data["web"] = web
+        for name, data in {
+            MARKER: (web["sha256"] + "\n").encode("ascii"),
+            ENTRY: b"<html>new entry</html>",
+            "unreal/dcc-assistant-web-0.1.1.zip": b"new zip",
+        }.items():
+            path = self.source / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(data)
+            self.data["files"][name] = digest(data)
+        new = self.write_manifest()
+        self.assertEqual(self.install(new)["previous"], old)
+        self.assertEqual(self.install(new)["action"], "unchanged")
+        self.cli("doctor", "--manifest-sha256", new)
+        self.cli("doctor", "--manifest-sha256", old, ok=False)
+        self.cli("rollback")
+        self.cli("doctor", "--manifest-sha256", old)
+        self.cli("rollback")
+        self.cli("doctor", "--manifest-sha256", new)
+        self.cli("uninstall")
         self.assertFalse(self.prefix.exists())
 
     def test_upgrade_keeps_one_previous_and_rollback_swaps_offline(self):

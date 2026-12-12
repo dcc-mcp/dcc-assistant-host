@@ -1,6 +1,7 @@
-"""Exercise native HTTP routing with a local recorder, without an embedded desktop or DCC."""
+"""Exercise native HTTP routing in memory without a listener, Desktop or a DCC."""
 
-import http.server
+import http.client
+import io
 import json
 import os
 import sys
@@ -21,20 +22,38 @@ A = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
 B = "cf0b508d-ad21-421c-a18e-a0246809d609"
 
 
-class Recorder(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
+class Recorder:
+    """Let HTTPConnection serialize the request and parse the response without a socket."""
+
+    def __init__(self, observed):
+        self.observed = observed
+        self.stream = io.BytesIO()
+
+    def sendall(self, data):
+        self.stream.write(data)
+
+    def setsockopt(self, *args):
         pass
 
-    def do_POST(self):
-        received = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.observed.append((self.path, received, self.headers.get("Authorization")))
+    def close(self):
+        self.stream.close()
+
+    def makefile(self, mode):
+        self.stream.seek(0)
+        method, path, _ = self.stream.readline().decode("ascii").split()
+        headers = http.client.parse_headers(self.stream)
+        received = json.loads(self.stream.read(int(headers["Content-Length"])))
+        self.observed.append((method, path, received, headers.get("Authorization")))
         action = received["operation"]
         result = {
             "bootstrap": {"grant": "0" * 64},
             "getSnapshot": {
                 "agent": {"id": "agent"},
                 "messages": [],
-                "sessions": [],
+                "sessions": [
+                    {"id": item, "agent_id": "agent"} for item in ("conversation-a", "ref")
+                ],
+                "composer": {"attachmentBytes": 4096, "imageBytes": 0, "skills": []},
                 "runs": [],
                 "sessionId": received["payload"].get("sessionId"),
             },
@@ -43,61 +62,60 @@ class Recorder(http.server.BaseHTTPRequestHandler):
             "revoke": {},
         }[action]
         data = json.dumps({"version": 1, "ok": True, "data": result}).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
 
 
 class ContractTest(unittest.TestCase):
     def test_http_keeps_same_pid_and_uuid_for_all_hosts(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             os.environ, CUEMESH_HOME=directory
-        ), http.server.HTTPServer(("127.0.0.1", 0), Recorder) as server:
-            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
-            thread.start()
-            try:
-                path = Path(directory) / "run" / "assistant-v1.json"
-                path.parent.mkdir()
-                endpoint = f"http://127.0.0.1:{server.server_port}/assistant/v1"
-                path.write_text(json.dumps({"version": 1, "endpoint": endpoint}))
-                for host in sorted(SUPPORTED_HOSTS):
-                    with self.subTest(host=host):
-                        server.observed = []
-                        session = DesktopSession(A, host)
-                        self.assertTrue(session.call({"type": "read"})["connected"])
-                        session.call({"type": "createSession", "agentId": "agent"})
-                        with self.assertRaisesRegex(RuntimeError, "conversation changed"):
-                            session.call({"type": "send", "text": "reject", "sessionId": "b"})
-                        session.call(
-                            {
-                                "type": "send",
-                                "sessionId": "conversation-a",
-                                "text": "read",
-                                "context": {"references": [{"id": "ref"}]},
-                            }
-                        )
-                        session.close()
+        ):
+            path = Path(directory) / "run" / "assistant-v1.json"
+            path.parent.mkdir()
+            endpoint = "http://127.0.0.1:1234/assistant/v1"
+            path.write_text(json.dumps({"version": 1, "endpoint": endpoint}))
+            context = {"referenceSessionIds": ["ref"], "skillIds": [], "attachments": []}
+            for host in sorted(SUPPORTED_HOSTS):
+                observed = []
+
+                def connect(address, *args):
+                    self.assertEqual(address, ("127.0.0.1", 1234))
+                    return Recorder(observed)
+
+                with self.subTest(host=host), patch("socket.create_connection", connect):
+                    session = DesktopSession(A, host)
+                    self.assertTrue(session.call({"type": "read"})["connected"])
+                    session.call({"type": "createSession", "agentId": "agent"})
+                    self.assertTrue(session.call({"type": "read"})["canSend"])
+                    with self.assertRaisesRegex(RuntimeError, "conversation changed"):
+                        session.call({"type": "send", "text": "reject", "sessionId": "b"})
+                    session.call(
+                        {
+                            "type": "send",
+                            "sessionId": "conversation-a",
+                            "text": "read",
+                            "context": context,
+                        }
+                    )
+                    session.close()
+                    self.assertEqual(
+                        [req["operation"] for _, _, req, _ in observed],
+                        ["bootstrap", "getSnapshot", "create", "getSnapshot", "send", "revoke"],
+                    )
+                    for method, route, req, auth in observed:
+                        self.assertEqual((method, route), ("POST", "/assistant/v1"))
                         self.assertEqual(
-                            [req["operation"] for _, req, _ in server.observed],
-                            ["bootstrap", "getSnapshot", "create", "send", "revoke"],
+                            req["instance"],
+                            {"dccType": host, "instanceId": A, "pid": os.getpid()},
                         )
-                        for route, req, auth in server.observed:
-                            self.assertEqual(route, "/assistant/v1")
-                            self.assertEqual(
-                                req["instance"],
-                                {"dccType": host, "instanceId": A, "pid": os.getpid()},
-                            )
-                            self.assertEqual(
-                                auth,
-                                None if req["operation"] == "bootstrap" else "Bearer " + "0" * 64,
-                            )
-                        sent = server.observed[3][1]["payload"]
-                        self.assertEqual(sent["context"]["references"], [{"id": "ref"}])
-                        self.assertTrue(sent["requestId"])
-            finally:
-                server.shutdown()
-                thread.join(timeout=2)
+                        self.assertEqual(
+                            auth,
+                            None if req["operation"] == "bootstrap" else "Bearer " + "0" * 64,
+                        )
+                    self.assertEqual(observed[3][2]["payload"], {"sessionId": "conversation-a"})
+                    sent = observed[4][2]["payload"]
+                    self.assertEqual(sent["context"], context)
+                    self.assertTrue(sent["requestId"])
 
     def test_malformed_registration_stays_unbound(self):
         for value in ("", None, "0" * 32, A[:8], A.replace("-", ""), "{" + A + "}", " " + A):

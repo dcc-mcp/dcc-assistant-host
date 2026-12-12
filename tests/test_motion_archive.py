@@ -56,6 +56,12 @@ class SourcePinTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Inconsistent"):
                 build_workspace.assemble(ROOT / "never.zip")
 
+    def test_motion_builder_rejects_handoff_override(self):
+        archive = Path("dcc-assistant-web-0.1.1.zip")
+        with patch.object(bundle, "PIN", motion.MOTION):
+            with self.assertRaisesRegex(ValueError, "Motion preview"):
+                build_kit.web_release(archive, "a" * 64)
+
     def test_candidate_cannot_inherit_or_forge_a_source_revision(self):
         pin = build_kit.candidate_lock()
         lock = dict(pin, candidate_lock_sha256=build_kit.CANDIDATE_LOCK_SHA256)

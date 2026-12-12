@@ -8,7 +8,8 @@ No replacement wheel is built or published.
 
 ## Offline inputs
 
-Keep `tools/stage_auroraview_runtime.py` next to `tools/stage_core_runtime.py`.
+Run from a trusted SDK checkout. Keep both staging scripts under `tools/`
+and the private directory helper in `src/dcc_assistant_host/installer.py`.
 Use a trusted Python 3.7+ interpreter, Git on PATH and a private local parent
 directory. No pip, uv, build backend, Qt or DCC installation is required to
 stage or verify. Use a separate new directory for each target.

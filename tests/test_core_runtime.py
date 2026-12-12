@@ -198,6 +198,43 @@ class CoreRuntimeTests(unittest.TestCase):
             data = (self.dest / name).read_bytes()
             self.assertEqual(item, {"sha256": digest(data), "size": len(data)})
 
+    def test_official_runtime_keeps_the_original_wheel_without_reading_git(self):
+        with patch.object(core, "_read_sources", side_effect=AssertionError("unexpected Git")):
+            result = core.stage_official(self.wheel, "3.7", self.dest)
+        summary = core.verify(self.dest, result["manifest_sha256"])
+        self.assertEqual(summary["format"], "private-core-wheel-v1")
+        self.assertEqual(summary["local_version"], core.VERSION)
+        self.assertNotIn("source", summary)
+        with zipfile.ZipFile(self.wheel) as wheel:
+            self.assertEqual(set(summary["files"]), {"python/" + n for n in wheel.namelist()})
+            for name in wheel.namelist():
+                self.assertEqual((self.dest / "python" / name).read_bytes(), wheel.read(name))
+        (self.dest / "python" / core.NATIVE).write_bytes(b"altered")
+        with self.assertRaises(ValueError):
+            core.verify(self.dest, result["manifest_sha256"])
+
+    def test_missing_maya_checkout_does_not_fall_back_to_an_official_wheel(self):
+        with self.assertRaisesRegex(ValueError, "repository"):
+            core.stage(self.wheel, None, "3.7", self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_official_cli_rejects_ambiguous_selection_and_wrong_abi(self):
+        arguments = [
+            "stage",
+            "--target-python",
+            "3.11",
+            "--wheel",
+            str(self.wheel),
+            "--output",
+            str(self.dest),
+        ]
+        with redirect_stderr(io.StringIO()):
+            for extra in [[], ["--official", "--core-repo", str(self.repo)]]:
+                with self.assertRaises(SystemExit):
+                    core.main(arguments + extra)
+            self.assertEqual(core.main(arguments + ["--official"]), 1)
+        self.assertFalse(self.dest.exists())
+
     def test_abi3_is_reproducible_between_private_roots(self):
         wheel = self.make_wheel(core.ABI3)
         first = self.stage("3.11", wheel)

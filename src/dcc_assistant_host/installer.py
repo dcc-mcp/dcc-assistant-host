@@ -54,6 +54,103 @@ def _is_admin():
     return os.geteuid() == 0
 
 
+def _windows_user_sid(kernel, security):
+    """Read TokenUser, which can differ from TokenOwner in an elevated shell."""
+    from ctypes import wintypes as win
+
+    kernel.GetCurrentProcess.restype = win.HANDLE
+    kernel.CloseHandle.argtypes = [win.HANDLE]
+    security.OpenProcessToken.argtypes = [win.HANDLE, win.DWORD, ctypes.POINTER(win.HANDLE)]
+    security.GetTokenInformation.argtypes = [
+        win.HANDLE,
+        win.DWORD,
+        win.LPVOID,
+        win.DWORD,
+        ctypes.POINTER(win.DWORD),
+    ]
+    security.ConvertSidToStringSidW.argtypes = [win.LPVOID, ctypes.POINTER(win.LPWSTR)]
+    token = win.HANDLE()
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        length = win.DWORD()
+        security.GetTokenInformation(token, 1, None, 0, ctypes.byref(length))
+        if ctypes.get_last_error() != 122 or not length.value:  # ERROR_INSUFFICIENT_BUFFER
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = ctypes.create_string_buffer(length.value)
+        if not security.GetTokenInformation(token, 1, info, length, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # TOKEN_USER starts with SID_AND_ATTRIBUTES.Sid.
+        sid = win.LPWSTR()
+        if not security.ConvertSidToStringSidW(win.LPVOID.from_buffer(info), ctypes.byref(sid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return sid.value
+        finally:
+            kernel.LocalFree(sid)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _mkdir_private(path):
+    """Protect a new directory at creation. Never rewrite an existing ACL."""
+    if os.name != "nt":
+        path.mkdir(mode=0o700)
+        return
+
+    from ctypes import wintypes as win
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("length", win.DWORD),
+            ("descriptor", win.LPVOID),
+            ("inherit_handle", win.BOOL),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.LocalFree.argtypes = [win.LPVOID]
+    kernel.LocalFree.restype = win.LPVOID
+    kernel.CreateDirectoryW.argtypes = [win.LPCWSTR, ctypes.POINTER(SecurityAttributes)]
+    convert = security.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [win.LPCWSTR, win.DWORD, ctypes.POINTER(win.LPVOID), win.LPVOID]
+
+    # A protected DACL is meaningless on a volume that does not persist ACLs
+    # (e.g. exFAT). Fail before creating anything rather than silently leaving
+    # the private directory with default permissions. Query the volume root so
+    # callers can create a new directory tree in one go.
+    kernel.GetVolumeInformationW.argtypes = [
+        win.LPCWSTR,
+        win.LPWSTR,
+        win.DWORD,
+        ctypes.POINTER(win.DWORD),
+        ctypes.POINTER(win.DWORD),
+        ctypes.POINTER(win.DWORD),
+        win.LPWSTR,
+        win.DWORD,
+    ]
+    flags = win.DWORD()
+    if not kernel.GetVolumeInformationW(
+        str(path.anchor), None, 0, None, None, ctypes.byref(flags), None, 0
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    _require(bool(flags.value & 0x00000008), "Filesystem does not support persistent ACLs")
+
+    # OWNER RIGHTS may refer to Administrators for an elevated build shell.
+    # Grant the installing account directly so its unelevated DCC can read it.
+    user = _windows_user_sid(kernel, security)
+    acl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})".format(user)
+    descriptor = win.LPVOID()
+    if not convert(acl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        if not kernel.CreateDirectoryW(str(path), ctypes.byref(attrs)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def _plain(path, directory=False):
     # Python 3.7 lstat on Windows can dereference a junction. Inspect the
     # directory entry itself before any call that could follow it.
@@ -332,7 +429,7 @@ class Package:
             _check_names(folder, actual, names)
             if target:
                 dest = target / relative
-                dest.mkdir(mode=0o700)
+                _mkdir_private(dest)
                 undo.callback(dest.rmdir)
         for name, expected in self.files.items():
             size = _transfer(self.root / name, expected, target / name if target else None, undo)
@@ -429,9 +526,9 @@ def _switch(prefix, slots, package):
     retired = None
     with ExitStack() as undo:
         if not slots:
-            prefix.mkdir(mode=0o700)
+            _mkdir_private(prefix)
             undo.callback(prefix.rmdir)
-        work.mkdir(mode=0o700)
+        _mkdir_private(work)
         undo.callback(work.rmdir)
         if package:
             staged = work / "new"
@@ -474,7 +571,7 @@ def _switch(prefix, slots, package):
 def _uninstall(prefix, slots):
     work = prefix / WORK
     with ExitStack() as undo:
-        work.mkdir(mode=0o700)
+        _mkdir_private(work)
         undo.callback(work.rmdir)
         _verify_slots(prefix, slots, changing=True)
         for name in slots:

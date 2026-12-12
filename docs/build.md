@@ -1,6 +1,6 @@
 # Build a deployment kit
 
-The builder consumes trusted **pure-Python wheels**, an independently pinned web archive, and optionally the private Windows service build. It checks wheel RECORD hashes and rejects native payloads in Python packages. It never installs a wheel or fetches code. Build wheels with a modern Python build environment, even when their target is an older embedded interpreter.
+Use `tools/build_workspace.py` for a reproducible build. It builds the SDK wheel from the current checkout and exports the selected host packages and AuroraView adapters at the Git commits in [integration-lock.json](../integration-lock.json). Start from a trusted, clean SDK checkout. Use a new output path for each build.
 
 For the isolated [DCC Buddy motion candidate](motion-candidate.md), use the
 separate offline builder. Its lock pins the merged Web source and a specific
@@ -8,22 +8,44 @@ local build. The original SDK release lock stays independent.
 
 ## Build from the source lock
 
-For Windows x64 use a fresh build environment outside any DCC. Use CPython 3.12, Git, Node 24.11.1 and npm. Start in a trusted checkout of this SDK. The integration lock identifies the exact commits used for the five assistant packages and their AuroraView adapters. A candidate commit may be ahead of its public release. The builder exports committed files to a private scratch directory. It never installs packages into an artist's interpreter.
+On Windows x64, prepare CPython 3.12, Git, Node 24.11.1 and npm outside the DCC. Run the following once from the SDK repository in PowerShell.
 
 ```powershell
 python -m venv .venv
 $python = ".\.venv\Scripts\python.exe"
 & $python -m pip install build==1.6.1 setuptools==84.2.1 wheel==0.48.0 hatchling==1.33.0
-& $python -I tools/build_workspace.py --fetch --output dcc-buddy.zip
 ```
 
-This connected preparation step fetches public Git revisions and installs the exact JavaScript dependency tree with lifecycle scripts disabled. It runs the web unit tests, rebuilds the ZIP and validates its previously reviewed SHA-256. Pass `--host maya` for a single host, or repeat `--host` to build a subset. Use `--external-adapters` only if your studio supplies the matching AuroraView adapters separately.
+### Build an isolated web 0.1.1 kit
 
-For an offline preparation machine, keep the selected Git repositories under one or more local parent directories with their original names. The repositories must contain the commits in [integration-lock.json](../integration-lock.json). Supply the approved web ZIP and omit `--fetch`. The builder uses no network access in this mode.
+Build the **0.1.1 handoff candidate** for all five hosts in one command. The lock supplies the web revision, ZIP SHA-256 and matching Unreal wheel source.
 
 ```powershell
-& $python -I tools/build_workspace.py --source-root $clones --archive $archive --host maya --output maya-desktop.zip
+& $python -I -B tools/build_workspace.py --fetch --web-version 0.1.1 --output dcc-buddy-011.zip
 ```
+
+Omit `--web-version` to retain the **0.1.0 baseline**. Explicit `--web-version 0.1.0` selects the same inputs.
+
+```powershell
+& $python -I -B tools/build_workspace.py --fetch --output dcc-buddy-010.zip
+```
+
+With `--fetch`, the builder fetches missing public commits through Git. When no archive is supplied, it verifies the front-end package version, runs `npm ci` from the committed lockfile with lifecycle scripts disabled, runs the Node unit tests and rebuilds the static ZIP. It checks the ZIP digest before building the wheels. This path does not launch a browser or require a prebuilt web ZIP.
+
+Pass `--host maya` for a single host or repeat `--host` to build a subset. Use `--external-adapters` only when the studio supplies the matching AuroraView adapters separately.
+
+### Rebuild offline
+
+Prepare the Python build environment above, the verified ZIP and local clones containing the selected commits. Set `$clones` to a parent of the repositories and `$release` to the directory containing the named ZIPs. Repeat `--source-root` for additional clone parents. Omit `--fetch` to use only local Git objects and skip Node and npm.
+
+```powershell
+& $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.1 --archive "$release\dcc-assistant-web-0.1.1.zip" --output offline-011.zip
+& $python -I -B tools/build_workspace.py --source-root $clones --archive "$release\dcc-assistant-web-0.1.0.zip" --output offline-010.zip
+```
+
+With `--archive` alone the exact filename selects the locked version. An explicit `--web-version` must agree with that filename. The optional `--web-sha256` on the workspace command requires `--archive` and can only confirm the locked digest. An unknown version, conflicting digest or changed ZIP stops the build. No sidecar checksum file is read.
+
+### Standalone service
 
 To use the assistant without the Desktop window, also supply `--service $service --service-sha256 $serviceSha --service-licenses $desktopSource`. The source lock records a Desktop revision with the required broker. Build that revision's Windows `dcc-buddy-service.exe` with `vx cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features assistant-service --bin dcc-buddy-service` from a prepared Desktop checkout. Use a trusted release or a controlled source build for the broker. Record the full SHA-256 of the exact executable supplied.
 
@@ -38,13 +60,40 @@ The generic kit includes pure-Python host entry points and the verified frontend
 - [Blender](https://github.com/dcc-mcp/blender-assistant/blob/main/docs/offline-blender.md) has its own dependency set. Houdini and 3ds Max also require different Core version ranges. Use separate Python directories and never overwrite a shared wheel cache. With uv, specify `--link-mode copy` before staging anything that will be changed.
 - The [external Unreal 4.18 launcher](https://github.com/dcc-mcp/unreal-assistant/blob/main/docs/python-sidecar.md) runs with a native 64-bit CPython and verified local wheels. The older frozen reference is unnecessary.
 
+## Verify the selected release
+
+The workspace commands above select one of these source sets. The top-level `web` and `packages` entries remain the baseline. The `web_variants["0.1.1"]` entry replaces only the web source and Unreal package for the candidate. Other package and native runtime revisions stay unchanged.
+
+| Web version | dcc-mcp/dcc-assistant commit | dcc-mcp/unreal-assistant commit |
+| --- | --- | --- |
+| 0.1.0 | `4ffb0219b993012e86cd180c9955167a1ae3ffde` | `bc212a8543fd9f4ab2f189ef89120038a17b0ed2` |
+| 0.1.1 | `73429b9cdfff7d90fe6f62c9f792bf4c0c8d7d01` | `a4a6c30a22762a831f442b33f6d9aa29ba106073` |
+
+| Web ZIP | Locked SHA-256 |
+| --- | --- |
+| `dcc-assistant-web-0.1.0.zip` | `11b3018e1251218a355ab3ef6ded7e3ac9701762fc336c629fa2af58ee6892f2` |
+| `dcc-assistant-web-0.1.1.zip` | `1bf9693a9fd971499b52313561ef4fd1358c7122b7d63d7e6197fe7e024b7a2f` |
+
+The kit builder verifies the archive again when staging, compares every staged asset with its expected digest and checks the SDK wheel against the checkout. Only the candidate kit's copy of `bundle.py` receives candidate pins. The SDK source, published wheel and `tools/stage_web.py` keep their 0.1.0 default. The kit includes both source sets in `integration-lock.json`. Check the `web` entry in `manifest.json` for the selected version and digest. The Unreal wheel keeps its Python package version 0.1.0 in both builds. Its source commit determines which web releases it accepts.
+
+Use the builder's `sha256` for the kit ZIP and its separate `manifest_sha256` for [install and doctor](installer.md#install-and-check). Point hosts at the installed `current\python` directory. To check the installed candidate in a fresh interpreter without opening a host or starting a broker, run the following from the SDK checkout.
+
+```powershell
+$lock = Get-Content -Raw .\integration-lock.json | ConvertFrom-Json
+$sha011 = $lock.web_variants.'0.1.1'.web.sha256
+& $python -I -S -B -c "import sys; sys.path.insert(0, sys.argv[1]); from dcc_assistant_host.bundle import PIN, packaged_entry; assert PIN.sha256 == sys.argv[2]; print(PIN.filename, packaged_entry())" "$prefix\current\python" $sha011
+if ($LASTEXITCODE) { throw 'Installed web verification failed' }
+```
+
+For the baseline use `$lock.web.sha256`. Cross-instance selections require a compatible broker advertising integer `handoffVersion: 1`.
+
 ## Prepare prebuilt wheels
 
 Start with a clean checkout of each selected project. Build the shared SDK and one or more assistant wheels with `python -m build --wheel --outdir <wheelhouse>` in each checkout. Use the matching AuroraView host adapter wheels when your studio does not already deploy them. Keep native runtime wheels specific to the host Python ABI in a separate location. Never share a CPython 3.7 native module with Python 3.11.
 
-Copy the approved `dcc-assistant-web-0.1.0.zip` to a local release directory. Its SHA-256 must be `11b3018e1251218a355ab3ef6ded7e3ac9701762fc336c629fa2af58ee6892f2`. The SDK installer has no flag to replace this pin. The Unreal 5 dock reads that ZIP; the other Python panels use verified assets staged from it.
-
 ## Assemble
+
+The lower-level `tools/build_kit.py` takes prebuilt wheels and an existing archive. It does not select Git revisions or read the workspace lock to constrain a caller-supplied 0.1.1 digest. For the candidate, supply the matching wheels from the table above and pass `--web-sha256 $sha011` with the 0.1.1 archive. Prefer the one-command workspace build for release reproduction.
 
 Here is a minimal Desktop-connected build for Maya with the AuroraView components provisioned by the host. The command runs in the SDK repository.
 

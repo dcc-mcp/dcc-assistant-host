@@ -7,6 +7,10 @@ from uuid import UUID
 SUPPORTED_HOSTS = frozenset({"maya", "houdini", "3dsmax", "unreal", "blender"})
 
 
+class UnconfirmedHandoff(RuntimeError):
+    """A handoff was posted but the broker returned no typed delivery receipt."""
+
+
 def canonical_id(value):
     if not isinstance(value, (str, UUID)):
         return None
