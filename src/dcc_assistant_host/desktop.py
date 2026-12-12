@@ -127,7 +127,7 @@ def _inspection_kind(skill):
     if not isinstance(skill, dict):
         return None
     kind = skill.get("inspection")
-    return kind if kind in _INSPECTION_KINDS else None
+    return kind if isinstance(kind, str) and kind in _INSPECTION_KINDS else None
 
 
 def _inspection_value(value, *, node=False):
@@ -574,6 +574,9 @@ class DesktopSession:
 
     def _connect(self, *, force=False):
         now = monotonic()
+        # Dedup is scoped to one broker generation: _refresh_endpoint clears the
+        # flag and cooldown when the descriptor identity changes, so a new broker
+        # can always bootstrap even after a failed prior request.
         if not force and now < self._next_connect:
             raise RuntimeError("Waiting to reconnect to Desktop")
         self._next_connect = now + 2
@@ -583,10 +586,13 @@ class DesktopSession:
         try:
             negotiated = self._post("bootstrap", {}, timeout=60)
             grant = negotiated.get("grant")
-        except (_DesktopRejected, OSError, http.client.HTTPException):
+        except Exception:
+            # Any failed request must leave the dedup state clear so the next
+            # read (or a broker switch) can request a fresh grant.
             self._requested = False
             raise
         if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
+            self._requested = False
             raise RuntimeError("Desktop did not issue a valid Assistant grant")
         self._grant = grant
         feature = negotiated.get("handoffVersion")
@@ -599,6 +605,7 @@ class DesktopSession:
             self._cancel_dictation()
         else:
             self._dictation_recording = None
+            self._dictation_session = None
         self._grant = None
         self._session_id = None
         self._requested = False
@@ -607,6 +614,8 @@ class DesktopSession:
         self._next_connect = 0.0
         self._workspace = None
         self._dictation = None
+        self._dictation_session = None
+        self._partial_replies = {}
         self._run_key = None
         self._run_attempt = None
         self._event_cursor = -1
@@ -631,7 +640,10 @@ class DesktopSession:
             port, identity = endpoint, ("port", endpoint)
         if identity == self._endpoint_identity:
             return port, False
-        changed = self._endpoint_identity is not None and self._grant is not None
+        # A new broker generation is a fresh bootstrap opportunity even if the
+        # previous attempt never yielded a grant. Do not carry its cooldown or
+        # outstanding-request flag onto the new endpoint.
+        changed = self._endpoint_identity is not None
         if changed and not allow_reconnect:
             self._clear_authorization(notify=False)
             raise RuntimeError("The Assistant is disconnected")
@@ -648,6 +660,7 @@ class DesktopSession:
         self._handoff_version = None
         self._options = None
         self._next_connect = 0
+        self._partial_replies = {}
         self._run_key = None
         self._run_attempt = None
         self._event_cursor = -1
@@ -660,6 +673,7 @@ class DesktopSession:
         self._workspace = None
         self._dictation = None
         self._dictation_recording = None
+        self._dictation_session = None
         self._endpoint_identity = None
         self._reconnected = None
 
@@ -679,7 +693,14 @@ class DesktopSession:
         self._run_attempt = attempt
         self._event_cursor = self._idle_cursors.get(self._session_id, -1)
         self._cursor_trusted = self._session_id in self._idle_cursors
-        self._partial_reply = ""
+        parked = self._partial_replies.pop(self._session_id, None)
+        if parked and parked["runKey"] == run_key and parked["attempt"] == attempt:
+            self._partial_reply = parked["text"]
+            # The parked text came from events before the cursor we restore; do
+            # not trust incremental deltas from older positions twice.
+            self._cursor_trusted = False
+        else:
+            self._partial_reply = ""
 
     def _consume_events(self, run_key, session_id, *, incremental=False):
         cursor = self._event_cursor
@@ -848,6 +869,7 @@ class DesktopSession:
                 "sessionId": self._session_id,
                 "runKey": run_key,
                 "status": "running",
+                **({"attempt": self._run_attempt} if self._run_attempt is not None else {}),
             }
         user = next((message for message in reversed(messages) if message["role"] == "user"), {})
         return {
@@ -890,6 +912,7 @@ class DesktopSession:
             refresh_run
             and refresh_run.get("sessionId") == session_id
             and refresh_run.get("runKey") == run_key
+            and refresh_run.get("attempt") == attempt
         ):
             self._refresh_run = None
             return {
@@ -973,17 +996,21 @@ class DesktopSession:
         return self._snapshot()
 
     def _cancel_dictation(self):
+        """Cancel an active recording against the session that started it."""
         recording = self._dictation_recording
         if recording is None or self._grant is None or self._port is None:
             self._dictation_recording = None
+            self._dictation_session = None
             return
-        payload = {"sessionId": self._session_id, "recordingId": recording, "action": "cancel"}
+        session_id = self._dictation_session or self._session_id
+        payload = {"sessionId": session_id, "recordingId": recording, "action": "cancel"}
         try:
             self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
         except (OSError, RuntimeError, ValueError):
             pass
         finally:
             self._dictation_recording = None
+            self._dictation_session = None
 
     def _dictation_operation(self, intent):
         action = intent.get("action")
@@ -1034,12 +1061,15 @@ class DesktopSession:
         response = self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
         projected = _dictation(response, (self._instance["instanceId"], session_id), recording)
         if projected is None:
-            self._dictation_recording = None
+            # The broker may still have a live recording. Keep the binding so a
+            # later cancel (or close) can release it against the original session.
             raise RuntimeError("Unexpected dictation response")
         if action == "start":
             self._dictation_recording = recording
+            self._dictation_session = session_id
         if projected["state"] in ("ended", "cancelled", "error"):
             self._dictation_recording = None
+            self._dictation_session = None
         return projected
 
     def _send(self, intent):
@@ -1173,6 +1203,19 @@ class DesktopSession:
         if action == "cancel":
             self._active_run = None
             self._refresh_run = None
+        if action in ("createSession", "openSession"):
+            # Release any recording against its original session before switching,
+            # otherwise the old recording stays live and cannot be cancelled.
+            self._cancel_dictation()
+            # Park streamed text so reopening an active session does not lose it.
+            if self._session_id and self._run_key and self._partial_reply:
+                self._partial_replies[self._session_id] = {
+                    "runKey": self._run_key,
+                    "attempt": self._run_attempt,
+                    "text": self._partial_reply,
+                }
+                if len(self._partial_replies) > 8:
+                    self._partial_replies.pop(next(iter(self._partial_replies)))
         if action == "createSession":
             self._session_id = response["sessionId"]
             self._session_current = False
@@ -1183,15 +1226,20 @@ class DesktopSession:
             self._active_run = None
             self._refresh_run = None
             self._run_key = None
+            self._run_attempt = None
             self._event_cursor = -1
             self._partial_reply = ""
 
     def close(self):
         if self._grant is None:
             self._dictation_recording = None
+            self._dictation_session = None
             return
         try:
             self._cancel_dictation()
+        except (OSError, RuntimeError, ValueError):
+            pass
+        try:
             self._post("revoke", {}, timeout=2)
         except (OSError, RuntimeError, ValueError):
             pass
@@ -1200,6 +1248,8 @@ class DesktopSession:
             self._handoff_version = None
             self._options = None
             self._session_id = None
+            self._dictation_recording = None
+            self._dictation_session = None
             self._active_run = None
             self._refresh_run = None
             self._session_current = False

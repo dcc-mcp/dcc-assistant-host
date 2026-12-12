@@ -61,6 +61,62 @@ class TestDesktop(unittest.TestCase):
         post.assert_not_called()
         start.assert_not_called()
 
+    def test_reopening_active_session_restores_parked_streamed_text(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._port = 1234
+        host._grant = "a" * 64
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 1
+        host._partial_reply = "streamed"
+
+        def post(operation, payload, timeout=10):
+            return {}
+
+        with patch.object(desktop, "desktop_endpoint", return_value=1234):
+            with patch.object(host, "_post", side_effect=post):
+                host.call({"type": "openSession", "sessionId": "two"})
+                # Switching away parks the streamed text under the original session.
+                self.assertEqual(host._partial_replies["one"]["text"], "streamed")
+                self.assertEqual(host._partial_replies["one"]["runKey"], "run")
+                host._session_id = "one"
+                # _begin_run restores matching text instead of discarding it.
+                host._begin_run("run", 1)
+        self.assertEqual(host._partial_reply, "streamed")
+        self.assertNotIn("one", host._partial_replies)
+
+    def test_unhashable_inspection_values_do_not_break_snapshot_reads(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        for bad in ([], {}, ["structure"], 1, True):
+            with self.subTest(inspection=bad):
+                self.assertIsNone(desktop._inspection_kind({"inspection": bad}))
+        snapshot = {
+            "agent": {"id": "dcc-assistant"},
+            "sessions": [],
+            "sessionId": None,
+            "messages": [],
+            "runs": [],
+            "composer": {
+                "attachmentBytes": 4096,
+                "imageBytes": 0,
+                "skills": [
+                    {"id": "s1", "inspection": []},
+                    {"id": "s2", "inspection": "structure"},
+                    {"id": "s3"},
+                ],
+            },
+        }
+        with patch("dcc_assistant_host.desktop.desktop_endpoint", return_value=1234):
+            with patch.object(
+                host,
+                "_post",
+                side_effect=[{"grant": "a" * 64}, snapshot],
+            ):
+                view = host.call({"type": "read"})
+        kinds = {s["id"]: s.get("inspection") for s in view["composer"]["skills"]}
+        self.assertEqual(kinds, {"s1": None, "s2": "structure", "s3": None})
+
     def test_descriptor_accepts_only_the_native_loopback_endpoint(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, CUEMESH_HOME=home):
             run = Path(home) / "run"

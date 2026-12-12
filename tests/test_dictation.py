@@ -175,6 +175,7 @@ class DictationSessionTests(unittest.TestCase):
             post.assert_not_called()
         self.host._dictation = CAPABILITY
         self.host._dictation_recording = RECORDING
+        self.host._dictation_session = SESSION
         bad_response = {
             "instanceId": IDENTITY,
             "sessionId": SESSION,
@@ -187,8 +188,10 @@ class DictationSessionTests(unittest.TestCase):
             with patch.object(self.host, "_post", return_value=bad_response):
                 with self.assertRaisesRegex(RuntimeError, "Unexpected dictation response"):
                     self.host.call(self.intent("read"))
-        self.assertIsNone(self.host._dictation_recording)
-        self.host._dictation_recording = RECORDING
+        # A rejected receipt must not drop the cancel binding: the broker may
+        # still have a live recording that close/session-switch must release.
+        self.assertEqual(self.host._dictation_recording, RECORDING)
+        self.assertEqual(self.host._dictation_session, SESSION)
         with patch.object(desktop, "desktop_endpoint", return_value=1234):
             with patch.object(
                 self.host,
@@ -204,7 +207,8 @@ class DictationSessionTests(unittest.TestCase):
             ):
                 with self.assertRaises(RuntimeError):
                     self.host.call(self.intent("read"))
-        self.assertIsNone(self.host._dictation_recording)
+        self.assertEqual(self.host._dictation_recording, RECORDING)
+        self.assertEqual(self.host._dictation_session, SESSION)
 
     def test_busy_session_and_recording_change_are_refused(self):
         self.connect()
@@ -226,6 +230,81 @@ class DictationSessionTests(unittest.TestCase):
 
         def post(operation, payload, timeout=10):
             calls.append(operation)
+            return {}
+
+        with patch.object(self.host, "_post", side_effect=post):
+            self.host.close()
+        self.assertEqual(calls, ["dictation", "revoke"])
+        self.assertIsNone(self.host._dictation_recording)
+
+    def test_session_switch_cancels_recording_on_its_original_session(self):
+        self.connect()
+        self.host._dictation_recording = RECORDING
+        self.host._dictation_session = SESSION
+        other_session = "142aeb98-1234-4abc-8888-000000000001"
+        calls = []
+
+        def post(operation, payload, timeout=10):
+            calls.append((operation, payload))
+            if operation == "create":
+                return {"sessionId": other_session}
+            return {}
+
+        with patch.object(desktop, "desktop_endpoint", return_value=1234):
+            with patch.object(self.host, "_post", side_effect=post):
+                self.host.call({"type": "createSession", "agentId": "dcc-assistant"})
+        cancels = [p for op, p in calls if op == "dictation"]
+        self.assertEqual(
+            cancels,
+            [{"sessionId": SESSION, "recordingId": RECORDING, "action": "cancel"}],
+        )
+        self.assertEqual(self.host._session_id, other_session)
+        self.assertIsNone(self.host._dictation_recording)
+        self.assertIsNone(self.host._dictation_session)
+
+    def test_open_session_also_cancels_original_recording(self):
+        self.connect()
+        self.host._dictation_recording = RECORDING
+        self.host._dictation_session = SESSION
+        other_session = "142aeb98-1234-4abc-8888-000000000001"
+        calls = []
+
+        def post(operation, payload, timeout=10):
+            calls.append((operation, payload))
+            return {}
+
+        with patch.object(desktop, "desktop_endpoint", return_value=1234):
+            with patch.object(self.host, "_post", side_effect=post):
+                self.host.call({"type": "openSession", "sessionId": other_session})
+        cancels = [p for op, p in calls if op == "dictation"]
+        self.assertEqual(cancels[0]["sessionId"], SESSION)
+        self.assertEqual(self.host._session_id, other_session)
+
+    def test_start_binds_recording_to_session_for_later_cancel(self):
+        self.connect()
+        started = {
+            "instanceId": IDENTITY,
+            "sessionId": SESSION,
+            "recordingId": RECORDING,
+            "state": "starting",
+            "text": "",
+            "partial": "",
+        }
+        with patch.object(desktop, "desktop_endpoint", return_value=1234):
+            with patch.object(self.host, "_post", return_value=started):
+                self.host.call(self.intent("start", language="zh-CN"))
+        self.assertEqual(self.host._dictation_session, SESSION)
+
+    def test_cancel_transport_failure_still_revokes_on_close(self):
+        self.connect()
+        self.host._dictation_recording = RECORDING
+        self.host._dictation_session = SESSION
+        calls = []
+
+        def post(operation, payload, timeout=10):
+            calls.append(operation)
+            if operation == "dictation":
+                raise OSError("transport down")
             return {}
 
         with patch.object(self.host, "_post", side_effect=post):

@@ -207,6 +207,39 @@ class CodeWorkspaceTests(unittest.TestCase):
             )
         )
 
+    def test_progress_refresh_is_not_matched_to_a_different_attempt(self):
+        self.connect({"supported": True, "progressAttempts": True})
+        self.host._session_current = True
+        self.host._refresh_run = {
+            "sessionId": "one",
+            "runKey": "run",
+            "status": "running",
+            "attempt": 2,
+        }
+        # A stale attempt must not consume the pending refresh.
+        self.assertIsNone(
+            self.host.call(
+                {
+                    "type": "progress",
+                    "sessionId": "one",
+                    "runKey": "run",
+                    "attempt": 1,
+                }
+            )
+        )
+        self.assertEqual(self.host._refresh_run["attempt"], 2)
+        # The matching attempt consumes it and reports a refresh.
+        result = self.host.call(
+            {
+                "type": "progress",
+                "sessionId": "one",
+                "runKey": "run",
+                "attempt": 2,
+            }
+        )
+        self.assertEqual(result["refresh"], True)
+        self.assertIsNone(self.host._refresh_run)
+
 
 class WorkspaceContractTest(unittest.TestCase):
     def test_no_absolute_paths_or_credentials_reach_the_view(self):

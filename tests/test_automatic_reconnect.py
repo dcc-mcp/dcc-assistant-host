@@ -184,6 +184,36 @@ class AutomaticReconnectTests(unittest.TestCase):
         self.assertEqual([call[0][0] for call in post.call_args_list], [])
         self.assertIsNone(self.host._grant)
 
+    def test_invalid_grant_does_not_block_rebootstrap_after_broker_switch(self):
+        # First bootstrap succeeds but issues an unusable grant.
+        with patch.object(self.host, "_post", return_value={"grant": "not-a-grant"}):
+            with self.assertRaisesRegex(RuntimeError, "valid Assistant grant"):
+                self.host.call({"type": "read"})
+        self.assertIsNone(self.host._grant)
+        self.assertFalse(self.host._requested)
+        # Switch to a new broker generation and recover within the cooldown.
+        self.write_descriptor(1235, advance_mtime=True)
+        responses = [{"grant": "f" * 64}, base_snapshot(NEW_SESSION)]
+        with patch.object(self.host, "_post", side_effect=responses) as post:
+            view = self.host.call({"type": "read"})
+        self.assertTrue(view["connected"])
+        self.assertEqual(self.host._grant, "f" * 64)
+        self.assertEqual(
+            [call[0][0] for call in post.call_args_list][:2], ["bootstrap", "getSnapshot"]
+        )
+
+    def test_invalid_grant_is_retryable_on_the_same_endpoint(self):
+        with patch.object(self.host, "_post", return_value={"grant": "bad"}):
+            with self.assertRaises(RuntimeError):
+                self.host.call({"type": "read"})
+        self.assertFalse(self.host._requested)
+        self.clock[0] += 3
+        responses = [{"grant": "a" * 64}, base_snapshot(NEW_SESSION)]
+        with patch.object(self.host, "_post", side_effect=responses):
+            view = self.host.call({"type": "read"})
+        self.assertTrue(view["connected"])
+        self.assertEqual(self.host._grant, "a" * 64)
+
     def test_connection_error_falls_back_to_next_read_reconnect(self):
         self.connect()
         with patch.object(self.host, "_post", side_effect=ConnectionRefusedError()):
