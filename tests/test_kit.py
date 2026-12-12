@@ -84,6 +84,23 @@ class KitTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             build.build([self.sdk, self.host], self.archive, first)
 
+    def test_kit_readme_repoints_guide_links_and_checkout_keeps_them(self):
+        kit = self.folder / "readme.zip"
+        build.build([self.sdk, self.host], self.archive, kit)
+        with zipfile.ZipFile(kit) as pack:
+            readme = pack.read("DCC-Buddy/README.md").decode("utf-8")
+            self.assertIn("](docs/core-runtime.md#stage-the-private-maya-adapter)", readme)
+            self.assertIn("](docs/core-runtime.md)", readme)
+            self.assertIn("](docs/auroraview-runtime.md)", readme)
+            self.assertIn("](docs/installer.md)", readme)
+            self.assertNotIn("](core-runtime.md#", readme)
+            self.assertNotIn("](auroraview-runtime.md)", readme)
+            self.assertIn("DCC-Buddy/docs/core-runtime.md", pack.namelist())
+            self.assertIn("DCC-Buddy/docs/auroraview-runtime.md", pack.namelist())
+        checkout = (build.ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
+        self.assertIn("](core-runtime.md#stage-the-private-maya-adapter)", checkout)
+        self.assertIn("](auroraview-runtime.md)", checkout)
+
     def test_standalone_service_and_unreal_archive_are_pinned(self):
         host = wheel(self.folder / "unreal.whl", "unreal-assistant")
         service = self.folder / build.SERVICE

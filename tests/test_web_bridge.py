@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from dcc_assistant_host.context import UnconfirmedHandoff  # noqa: E402
 from dcc_assistant_host.web_bridge import WebBridge  # noqa: E402
 
 
@@ -40,3 +41,23 @@ class TestDocumentGate(unittest.TestCase):
         view.eval_js.assert_not_called()
         self.assertFalse(bridge.ready(bridge._nonce))
         transport.call.assert_not_called()
+
+    def test_unconfirmed_handoff_is_a_distinct_sanitized_outcome(self):
+        identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
+        context = Mock(return_value=SimpleNamespace(dcc="maya", instance_id=identity))
+        view = Mock(current_url="", is_loading=False)
+        transport = Mock()
+        bridge = WebBridge(view, "", identity, transport, context, "maya")
+        self.addCleanup(bridge.close)
+        bridge.install()
+        nonce = bridge._nonce
+        self.assertTrue(bridge.ready(nonce))
+
+        transport.call.side_effect = UnconfirmedHandoff("internal detail must not leak")
+        ticket = bridge.submit({"type": "send", "sessionId": "s", "text": "hi"}, nonce)
+        self.assertIsNotNone(ticket)
+        result = bridge.collect(ticket, nonce)
+        self.assertEqual(result, {"status": "unconfirmed"})
+        script = bridge.bootstrap_script()
+        self.assertIn("reply.status === 'unconfirmed'", script)
+        self.assertNotIn("internal detail must not leak", script)

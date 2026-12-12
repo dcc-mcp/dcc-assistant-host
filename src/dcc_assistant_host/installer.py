@@ -115,6 +115,27 @@ def _mkdir_private(path):
     convert = security.ConvertStringSecurityDescriptorToSecurityDescriptorW
     convert.argtypes = [win.LPCWSTR, win.DWORD, ctypes.POINTER(win.LPVOID), win.LPVOID]
 
+    # A protected DACL is meaningless on a volume that does not persist ACLs
+    # (e.g. exFAT). Fail before creating anything rather than silently leaving
+    # the private directory with default permissions. Query the volume root so
+    # callers can create a new directory tree in one go.
+    kernel.GetVolumeInformationW.argtypes = [
+        win.LPCWSTR,
+        win.LPWSTR,
+        win.DWORD,
+        ctypes.POINTER(win.DWORD),
+        ctypes.POINTER(win.DWORD),
+        ctypes.POINTER(win.DWORD),
+        win.LPWSTR,
+        win.DWORD,
+    ]
+    flags = win.DWORD()
+    if not kernel.GetVolumeInformationW(
+        str(path.anchor), None, 0, None, None, ctypes.byref(flags), None, 0
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    _require(bool(flags.value & 0x00000008), "Filesystem does not support persistent ACLs")
+
     # OWNER RIGHTS may refer to Administrators for an elevated build shell.
     # Grant the installing account directly so its unelevated DCC can read it.
     user = _windows_user_sid(kernel, security)

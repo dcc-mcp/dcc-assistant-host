@@ -16,7 +16,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .context import SUPPORTED_HOSTS, canonical_id
+from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _ROUTE = "/assistant/v1"
 _MAX_RESPONSE = 4 * 1024 * 1024
@@ -284,7 +284,7 @@ def _confirm_delivery(response):
             and re.fullmatch("[a-f0-9]{64}", sha)
         ):
             return
-    raise RuntimeError("Unable to confirm delivery. Check the receipt before retrying.")
+    raise UnconfirmedHandoff("Unable to confirm delivery. Check the receipt before retrying.")
 
 
 def desktop_endpoint():
@@ -458,7 +458,13 @@ class DesktopSession:
         text = intent.get("text")
         if not _nonblank(text):
             raise ValueError("Expected nonempty turn text")
-        payload = {"sessionId": self._session_id, "text": text.strip(), "requestId": str(uuid4())}
+        if "\0" in text:
+            raise ValueError("Invalid turn text")
+        # Forward the prompt verbatim. Trimming would drop leading Markdown
+        # indentation, and the ordinary-send path has no 16 KiB text limit of
+        # its own: the broker advertises and enforces that bound. Only the
+        # outgoing cross-instance note keeps its own smaller cap.
+        payload = {"sessionId": self._session_id, "text": text, "requestId": str(uuid4())}
         outgoing = False
         if "context" in intent:
             context = intent["context"]
@@ -470,7 +476,7 @@ class DesktopSession:
                 raise RuntimeError("No current composer selections are available")
             payload["context"] = self._options.select(context)
             outgoing = "handoffTargetId" in context
-        if "\0" in text or not _fits(payload["text"], _MAX_NOTE if outgoing else 16 * 1024):
+        if outgoing and not _fits(text, _MAX_NOTE):
             raise ValueError("Invalid turn text or UTF-8 size")
         response = self._post("send", payload)
         if outgoing:

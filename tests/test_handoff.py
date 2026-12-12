@@ -9,6 +9,7 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from dcc_assistant_host import desktop  # noqa: E402
+from dcc_assistant_host.context import UnconfirmedHandoff  # noqa: E402
 
 
 def uid(n):
@@ -106,7 +107,7 @@ class TestHandoff(unittest.TestCase):
             dict(
                 sessionId="current",
                 requestId=payload["requestId"],
-                text=text.strip(),
+                text=text,
                 context=context,
             ),
         )
@@ -132,9 +133,11 @@ class TestHandoff(unittest.TestCase):
         )
         self.post.return_value = DELIVERY
         exact = "中" * 680 + "😀😀"
-        self.send(OUT, " " + exact + " ")
+        # Ordinary prompt text is forwarded verbatim, including surrounding
+        # whitespace. The 2048-byte cap applies only to outgoing handoff notes.
+        self.send(OUT, exact)
         self.assertEqual(self.post.call_count, 5)
-        for text in ("", "  ", "bad\0note", exact + "x", "\ud800"):
+        for text in ("", "  ", "bad\0note", exact + "x", " " + exact + " ", "\ud800"):
             self.reject(OUT, text)
         self.post.return_value = {"status": "queued", "runKey": "local"}
         context = {**IN, "skillIds": ["maya-scene"], "attachments": [TEXT]}
@@ -283,8 +286,11 @@ class TestHandoff(unittest.TestCase):
         ):
             with self.subTest(context=context):
                 self.reject(context)
-        self.reject(IN, "😀" * 4097)
-        self.send(IN, "😀" * 4096)
+        # A reply to a received handoff is ordinary prompt text: no 16 KiB
+        # ordinary-send limit and no trimming. Only NUL and blank text are
+        # rejected locally; the broker enforces its own advertised bounds.
+        self.send(IN, "😀" * 4097)
+        self.send(IN, "  indented reply\n  ")
 
     def test_utf8_files_respect_advertised_and_broker_byte_limits(self):
         self.connect(handoffVersion=1)
@@ -333,7 +339,7 @@ class TestHandoff(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.post.reset_mock()
                 self.post.return_value = reply
-                with self.assertRaisesRegex(RuntimeError, "confirm delivery"):
+                with self.assertRaises(UnconfirmedHandoff):
                     self.send(OUT)
                 self.post.assert_called_once()
 

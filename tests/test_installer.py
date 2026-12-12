@@ -122,6 +122,41 @@ class TestInstaller(unittest.TestCase):
             installer._mkdir_private(self.current)
         self.assertEqual(dacl(self.current), previous)
 
+    @unittest.skipUnless(os.name == "nt", "Windows directory permissions")
+    def test_private_directory_requires_persistent_acls_before_creation(self):
+        import ctypes
+
+        real_windll = ctypes.WinDLL
+        real_kernel = real_windll("kernel32", use_last_error=True)
+
+        class NoAclWinDLL:
+            """A WinDLL factory whose kernel32 reports no persistent ACLs."""
+
+            def __new__(cls, name, *args, **kwargs):
+                if name.lower().startswith("kernel32"):
+                    return _NoAclKernel()
+                return real_windll(name, *args, **kwargs)
+
+        class _NoAclKernel:
+            def __getattr__(self, name):
+                return getattr(real_kernel, name)
+
+            @staticmethod
+            def GetVolumeInformationW(*_args):
+                # argtypes are not applied to a Python callable, so the output
+                # argument is still the raw byref object from the caller.
+                flags_out = _args[5]
+                target = getattr(flags_out, "_obj", flags_out)
+                target.value = 0x00000003
+                return 1
+
+        target = self.root / "no-acl-volume" / "private"
+        with patch.object(installer.ctypes, "WinDLL", NoAclWinDLL):
+            with self.assertRaisesRegex(ValueError, "persistent ACLs"):
+                installer._mkdir_private(target)
+        self.assertFalse(target.parent.exists())
+        self.assertFalse(target.exists())
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

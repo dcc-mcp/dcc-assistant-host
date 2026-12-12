@@ -32,7 +32,7 @@ The [0.1.1 integration kit](docs/build.md#build-an-isolated-web-011-kit) can als
 
 | Selection in the latest idle session | What the SDK sends |
 | --- | --- |
-| Another instance | Its opaque `handoffTargetId` and a trimmed note of at most 2048 UTF-8 bytes. Session references, Skills and attachments must be empty. |
+| Another instance | Its opaque `handoffTargetId` and a note of at most 2048 UTF-8 bytes, sent verbatim. Session references, Skills and attachments must be empty. |
 | A received handoff | Its opaque `handoffId` with a local question, optionally one local Skill and text files. No session references or images. |
 
 The SDK checks the recipient UUID, host and PID. It accepts empty-note locators and legacy summaries, removes legacy note text from the web view and validates optional `clientId`, `contextId`, `recordId` and `kind` fields. Only the broker resolves the record and authorizes the operation. An outgoing delivery requires a `delivered` receipt with a complete handoff UUID and SHA-256. Check the receipt before manually retrying an uncertain delivery.

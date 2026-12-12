@@ -300,7 +300,16 @@ def _package(wheels, archive, service, service_sha256, service_licenses, web_sha
     elif service_sha256 or service_licenses:
         raise ValueError("Unexpected service options for a desktop-only kit")
     files["installer.py"] = files["python/dcc_assistant_host/installer.py"]
-    files["README.md"] = read(ROOT / "docs/quickstart.md")
+    # The quickstart lives at docs/quickstart.md in the checkout (where its
+    # sibling links resolve) and at the kit root (where the guides move under
+    # docs/). Repoint the in-kit guide link so both locations work.
+    quickstart = read(ROOT / "docs/quickstart.md").decode("utf-8")
+    files["README.md"] = (
+        quickstart.replace("](core-runtime.md#", "](docs/core-runtime.md#")
+        .replace("](core-runtime.md)", "](docs/core-runtime.md)")
+        .replace("](auroraview-runtime.md)", "](docs/auroraview-runtime.md)")
+        .encode("utf-8")
+    )
     files["docs/installer.md"] = read(ROOT / "docs/installer.md")
     files["docs/core-runtime.md"] = read(ROOT / "docs/core-runtime.md")
     files["docs/auroraview-runtime.md"] = read(ROOT / "docs/auroraview-runtime.md")
