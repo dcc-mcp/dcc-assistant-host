@@ -127,7 +127,16 @@ def _wheel(data):
         if name.startswith("dcc_assistant_host/_web/") and dist == SDK:
             # Always use the independently verified archive, even for pre-staged wheels.
             continue
-        if not name.startswith(module) or Path(name).suffix not in _ALLOWED:
+        # Blender's docking module imports demo.HTML even for the standalone
+        # window. This one adapter resource is outside the assistant web root.
+        blender_dock_asset = (
+            dist == "auroraview-blender"
+            and name == "auroraview_blender/assets/scene.html"
+            and digest(value) == "786c3a706802968b6218f99769de30480efe2abb6c66cf823e267ccf03066e6c"
+        )
+        if not name.startswith(module) or (
+            Path(name).suffix not in _ALLOWED and not blender_dock_asset
+        ):
             raise ValueError("Unexpected package payload: " + name)
         copied["python/" + name] = value
     if "python/" + module + "__init__.py" not in copied:
@@ -197,6 +206,9 @@ def _package(wheels, archive, service, service_sha256, service_licenses):
     files["installer.py"] = files["python/dcc_assistant_host/installer.py"]
     files["README.md"] = read(ROOT / "docs/quickstart.md")
     files["docs/installer.md"] = read(ROOT / "docs/installer.md")
+    files["docs/core-runtime.md"] = read(ROOT / "docs/core-runtime.md")
+    files["docs/auroraview-runtime.md"] = read(ROOT / "docs/auroraview-runtime.md")
+    files["integration-lock.json"] = read(ROOT / "integration-lock.json")
     files["launch/environment.ps1"] = read(ROOT / "launch/environment.ps1")
     files["launch/entry.py"] = read(ROOT / "launch/entry.py")
     for host in hosts:

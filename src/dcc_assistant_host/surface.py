@@ -1,17 +1,12 @@
 """Mount the reviewed frontend and attach its native session when the host is registered."""
 
-import sys
-
 from .desktop import DesktopSession
 from .web_bridge import WebBridge
 
 
 def assistant_entry_url():
-    return (
-        "https://auroraview.localhost/index.html"
-        if sys.platform == "win32"
-        else "auroraview://index.html"
-    )
+    """Match the fixed origin returned by Core's get_auroraview_entry_url on all hosts."""
+    return "https://auroraview.localhost/index.html"
 
 
 def create_child_view(create_frontend, parent, entry, **options):

@@ -10,6 +10,13 @@ from dcc_assistant_host import surface
 
 
 class TestSurface(unittest.TestCase):
+    def test_document_challenge_uses_the_same_core_url_on_each_platform(self):
+        for platform in ("win32", "darwin", "linux"):
+            with patch.object(sys, "platform", platform):
+                self.assertEqual(
+                    surface.assistant_entry_url(), "https://auroraview.localhost/index.html"
+                )
+
     def test_adapter_receives_only_the_verified_entry_and_child_options(self):
         create = Mock()
         parent = object()

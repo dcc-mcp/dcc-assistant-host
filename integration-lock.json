@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "channel": "integration-preview",
+  "web": {
+    "repo": "dcc-mcp/dcc-assistant",
+    "revision": "4ffb0219b993012e86cd180c9955167a1ae3ffde",
+    "sha256": "11b3018e1251218a355ab3ef6ded7e3ac9701762fc336c629fa2af58ee6892f2"
+  },
+  "packages": {
+    "maya-assistant": {
+      "repo": "dcc-mcp/maya-assistant",
+      "revision": "8be99e2d7f1a0eaf0dc80439c10d7557caefba48"
+    },
+    "auroraview-maya": {
+      "repo": "try-auroraview/auroraview-maya",
+      "revision": "e4d58ebce399be35ef2c1aeeced67ee8a6597901"
+    },
+    "houdini-assistant": {
+      "repo": "dcc-mcp/houdini-assistant",
+      "revision": "82f0fd5bf6c6512ff97be520206f4689c3492b61"
+    },
+    "auroraview-houdini": {
+      "repo": "try-auroraview/auroraview-houdini",
+      "revision": "6e9c78fae428f8443ff1ba58245a9fdbb8af81b4"
+    },
+    "3dsmax-assistant": {
+      "repo": "dcc-mcp/3dsmax-assistant",
+      "revision": "6a57f2f56620b084f7414f484983c1f32ebd5f0c"
+    },
+    "auroraview-3dsmax": {
+      "repo": "try-auroraview/auroraview-3dsmax",
+      "revision": "71f0ed7b05fa743011447129e50276196248715a"
+    },
+    "blender-assistant": {
+      "repo": "dcc-mcp/blender-assistant",
+      "revision": "75debf1561f6ee6550b6f6bec3ca0093ad0dc6f1"
+    },
+    "auroraview-blender": {
+      "repo": "try-auroraview/auroraview-blender",
+      "revision": "e1783267a6f6df10df6e0e6b8b41573a701c4b94"
+    },
+    "unreal-assistant": {
+      "repo": "dcc-mcp/unreal-assistant",
+      "revision": "bc212a8543fd9f4ab2f189ef89120038a17b0ed2"
+    }
+  },
+  "native": {
+    "desktop": {
+      "repo": "dcc-mcp/dcc-mcp-desktop",
+      "revision": "c8df06c6c6d44ffeeeae142c8e72393130f53491"
+    },
+    "maya-adapter": {
+      "repo": "dcc-mcp/dcc-mcp-maya",
+      "revision": "a9b13d0a1f7b178e750eb085eded1d8e7b987b96"
+    },
+    "maya-core": {
+      "repo": "dcc-mcp/dcc-mcp-core",
+      "revision": "9d5ba939444a31ed891da42c3cc9a3727834ff4c"
+    },
+    "max-adapter": {
+      "repo": "dcc-mcp/dcc-mcp-3dsmax",
+      "revision": "e6d43661cbfe6094e1aee18f2914116513876837"
+    },
+    "houdini-adapter": {
+      "repo": "dcc-mcp/dcc-mcp-houdini",
+      "tag": "v0.45.0",
+      "revision": "b4617c5a722ebb2c3000afbdf3bee5751b827d9c"
+    },
+    "blender-adapter": {
+      "repo": "dcc-mcp/dcc-mcp-blender",
+      "revision": "1f1dacc54c1bb9fa0f8b347f345437f59c23e40d"
+    },
+    "unreal-editor": {
+      "repo": "dcc-mcp/dcc-mcp-unreal",
+      "revision": "2c96ab1f8730a1c55401df9ca56bc1672f4110d8"
+    },
+    "unreal-418": {
+      "repo": "dcc-mcp/dcc-mcp-unreal",
+      "revision": "db4566b2fdadcc9036f435f0fcc2db2318ed06e8"
+    },
+    "auroraview-qt": {
+      "repo": "try-auroraview/auroraview",
+      "revision": "b8e1c6d72bf95b83a76bc43adc5236f72425588c"
+    },
+    "auroraview-ffi": {
+      "repo": "try-auroraview/auroraview",
+      "revision": "2a4617e68735e3f5b3259aa35059d16a7cf4a235"
+    },
+    "auroraview-unreal": {
+      "repo": "try-auroraview/auroraview-unreal",
+      "revision": "b81ae01889b33e11023c3be60ba91482a44c5296"
+    }
+  }
+}

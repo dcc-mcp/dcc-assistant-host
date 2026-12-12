@@ -19,6 +19,10 @@ python -I -S "$source\installer.py" doctor --prefix "$prefix"
 
 Use the same installer and a fresh trusted manifest for upgrades. Close the panels before upgrading. The stable entry point is `$prefix\current`. See [installer operations](docs/installer.md) for rollback, repair and removal.
 
+## Match the native runtime
+
+The selected source commits are in `integration-lock.json`. Follow [the Core guide for Maya](core-runtime.md) and [the AuroraView guide for Qt hosts](auroraview-runtime.md) if the deployed wheels predate those APIs. Prepare these dependencies outside the installed kit. See the [source repository](https://github.com/dcc-mcp/dcc-assistant-host) for the build tools.
+
 ## Connect a host
 
 The kit includes the host packages named in `manifest.json`. Use one mode per launch. No administrator, system PATH edit, firewall change or public listener is required.
