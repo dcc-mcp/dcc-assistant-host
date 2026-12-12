@@ -6,6 +6,21 @@
     "revision": "4ffb0219b993012e86cd180c9955167a1ae3ffde",
     "sha256": "11b3018e1251218a355ab3ef6ded7e3ac9701762fc336c629fa2af58ee6892f2"
   },
+  "web_variants": {
+    "0.1.1": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "73429b9cdfff7d90fe6f62c9f792bf4c0c8d7d01",
+        "sha256": "1bf9693a9fd971499b52313561ef4fd1358c7122b7d63d7e6197fe7e024b7a2f"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "a4a6c30a22762a831f442b33f6d9aa29ba106073"
+        }
+      }
+    }
+  },
   "packages": {
     "maya-assistant": {
       "repo": "dcc-mcp/maya-assistant",
