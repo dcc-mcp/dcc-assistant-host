@@ -16,6 +16,7 @@ import tempfile
 import zipfile
 from contextlib import ExitStack
 from email.parser import BytesParser
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from typing import NamedTuple
 
@@ -33,6 +34,19 @@ ABI3 = "cp38-abi3-win_amd64"
 TARGETS = {"3.7": CP37, **{"3.{}".format(n): ABI3 for n in range(8, 15)}}
 MANIFEST = "manifest.json"
 SERVER = "dcc-mcp-server>=0.18.17,<1.0.0"
+
+
+def _directory_factory():
+    # Import only the SDK's own installer from this checkout. Neither the
+    # incoming wheel nor the adapter Git tree can supply installation code.
+    source = Path(__file__).resolve().parents[1] / "src/dcc_assistant_host/installer.py"
+    spec = spec_from_file_location("_dcc_buddy_offline_installer", str(source))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._mkdir_private
+
+
+_mkdir_private = _directory_factory()
 
 
 class WheelPin(NamedTuple):
@@ -422,7 +436,7 @@ def _publish(destination, payload, manifest):
     """Reserve the name exclusively and unwind only files created by this invocation."""
     digest = _sha(manifest)
     with ExitStack() as rollback:
-        destination.mkdir(mode=0o700)
+        _mkdir_private(destination)
         rollback.callback(destination.rmdir)
         created = {destination}
         for name, data in [*sorted(payload.items()), (MANIFEST, manifest)]:
@@ -431,7 +445,7 @@ def _publish(destination, payload, manifest):
             for part in path.relative_to(destination).parts[:-1]:
                 parent = parent / part
                 if parent not in created:
-                    parent.mkdir(mode=0o700)
+                    _mkdir_private(parent)
                     rollback.callback(parent.rmdir)
                     created.add(parent)
                 _regular(parent, directory=True)

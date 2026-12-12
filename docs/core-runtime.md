@@ -16,6 +16,10 @@ missing call site.
 
 ## Prepare the offline inputs
 
+Run these commands from a trusted SDK checkout. The staging tools share the
+private directory helper in `src/dcc_assistant_host/installer.py`. Preserve
+the checkout layout when copying the tools to a disconnected machine.
+
 Use trusted copies of the script, a current CPython build interpreter
 (recommended 3.12 or later) and Git on a trusted absolute PATH entry. The
 tool uses the Python standard library and local Git object reads. The build
@@ -130,10 +134,102 @@ On Python 3.7, metadata-only probes before the native module loads may need
 the `importlib_metadata` backport. The tool does not install dependencies,
 create services or edit Maya profiles.
 
+## Stage the private Maya adapter
+
+Use `tools/stage_maya_adapter.py` from the SDK checkout when Maya may have
+imported another Core during startup. For example, a cached 0.20.39 package
+can remain active even with a private directory first on `PYTHONPATH`.
+In that case the supervisor cannot import `confirm_sidecar_registration`
+and skips UUID generation when the caller supplies no ID.
+
+The tool places the unmodified
+[standard Maya plug-in](https://github.com/dcc-mcp/dcc-mcp-maya/blob/a9b13d0a1f7b178e750eb085eded1d8e7b987b96/maya/plugin/dcc_mcp_maya_plugin.py)
+beside the private adapter and Core. Its `_ensure_package_importable()`
+chooses the sibling import directory, moves it to the front of `sys.path`
+and clears cached `dcc_mcp_maya` and `dcc_mcp_core` modules if a loaded
+package comes from a different directory. Keep one module root per target.
+
+### Inputs and commands
+
+Use the `$root` and trusted `$receipt.manifest_sha256` from the Core stage
+above. The input must still pass the original Core verifier. Supply a
+self-contained local clone or linked worktree of `dcc-mcp/dcc-mcp-maya`
+containing commit `a9b13d0a1f7b178e750eb085eded1d8e7b987b96` (0.9.49).
+The checkout may have uncommitted edits. Only pinned Git objects are read.
+Use a trusted local Git executable and a fresh output path under an existing
+private parent outside the two inputs. Do not use a Maya installation,
+profile, shared package cache or existing module directory.
+
+```powershell
+$mayaRepo = '.\sources\dcc-mcp-maya'
+$coreRoot = $root
+$corePin = $receipt.manifest_sha256
+$target = '3.7'
+$moduleRoot = Join-Path $env:LOCALAPPDATA ("Maya adapter " + [guid]::NewGuid().ToString('N'))
+$tool = '.\tools\stage_maya_adapter.py'
+$result = python -I -S -B $tool stage --maya-repo $mayaRepo --core-root $coreRoot --core-manifest-sha256 $corePin --target-python $target --output $moduleRoot
+if ($LASTEXITCODE -ne 0) { throw 'Private Maya adapter staging failed' }
+$module = $result | ConvertFrom-Json
+$modulePin = $module.manifest_sha256
+python -I -S -B $tool verify --root $moduleRoot --manifest-sha256 $modulePin --core-manifest-sha256 $corePin --target-python $target
+if ($LASTEXITCODE -ne 0) { throw 'Private Maya adapter verification failed' }
+$module.plugin
+$module.python_root
+```
+
+For CPython 3.10, use a Core tree staged for `3.10`, its own external
+digest, `$target = '3.10'` and a second new module root. The declared minor
+version must match even within the ABI3 family. The build interpreter can
+differ from the target. No host discovery is performed.
+
+| Target | Relative path from the module root |
+| --- | --- |
+| All | `plug-ins/dcc_mcp_maya_plugin.py` |
+| 3.7 (Maya 2022) | `python37/dcc_mcp_maya/`, `python37/dcc_mcp_core/` and Core's private `.dist-info` |
+| 3.8–3.14 | `python/dcc_mcp_maya/`, `python/dcc_mcp_core/` and Core's private `.dist-info` |
+
+Keep **both** pins in the deployment record outside the module. The
+required `--manifest-sha256` on `verify` authenticates the new module.
+The optional `--core-manifest-sha256` and `--target-python` also check it
+against the intended input and host. Verification needs only the staged
+directory, trusted tools and pins. It works offline without the source clone
+or original Core directory.
+
+### Contents and activation
+
+The tool checks the raw commit and a SHA-256 inventory of 470 Git blobs
+covering paths, sizes and content digests. This includes the adapter's
+Python files, skill resources and schemas, the plug-in and
+`licenses/dcc-mcp-maya/LICENSE`. The plug-in SHA-256 is
+`6fc95c8b214295554d34589dd1b751f293e82d16f841468690cb10a9a2cc5065`.
+The module retains the Core license, notices, RECORD, `upstream/` evidence
+and the original manifest as `core-manifest.json`. Staging rechecks Core's
+RECORD against the relocated files. The only native extension
+is the private Core's verified `_core.pyd`. No sidecar binary, DCC Buddy kit,
+installer, Maya module ZIP, `.mod` file or `userSetup.py` is generated.
+Keep this tree private and separate from redistribution artifacts.
+
+Verify the tree before use. Configure the managed test process to suppress
+bytecode writes before Python starts (for example `PYTHONDONTWRITEBYTECODE=1`).
+Verification rejects caches, links and extra files. Use the absolute
+`$module.plugin` path when loading the standard plug-in in a fresh Maya
+process. Avoid loading another plug-in with the same name first. Changing
+the import path cannot unload a previously initialized native extension or
+stop another running adapter. If the origin is wrong, restart with the
+correct private path. Leave the original installation intact.
+
+The adapter declares `dcc-mcp-server>=0.22.2,<0.23.0`. Provision that
+dependency separately. Confirm that the loaded adapter and Core come from
+`$module.python_root`, the confirmation helper is callable, and the
+sidecar's full UUID and host PID match the current process registration.
+An offline verification cannot establish live registration. For rollback,
+close the test process and restore the previous launch selection.
+
 ## Acceptance and rollback
 
-Run `python -I -S -B tests/test_core_runtime.py -v` for the offline fixture
-suite. After verifying the external pin, set `$matchingPython` to the absolute
+Run `python -I -S -B tests/test_core_runtime.py -v` and
+`python -I -S -B tests/test_maya_adapter.py -v` for the offline fixture
+suites. After verifying the external pin, set `$matchingPython` to the absolute
 path of a trusted standalone CPython executable matching the target. Keep
 the same `$root` variable. This separate acceptance step loads the trusted
 extension and checks both APIs.

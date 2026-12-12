@@ -134,6 +134,7 @@ def _wheel(source, scratch, name):
         [
             sys.executable,
             "-I",
+            "-B",
             "-m",
             "build",
             "--wheel",
@@ -219,6 +220,7 @@ def assemble(
     service_licenses=None,
     external_adapters=False,
     fetch=False,
+    web_sha256=None,
 ):
     locks = json.loads(LOCK.read_text(encoding="utf-8"))
     if locks["schema"] != 1 or locks["web"]["sha256"] != build_kit.bundle.PIN.sha256:
@@ -227,6 +229,10 @@ def assemble(
         raise FileExistsError("Choose a new kit path")
     if archive is None and not fetch:
         raise ValueError("Offline builds require --archive. Use --fetch to rebuild the web ZIP.")
+    if archive is None and web_sha256 is not None:
+        raise ValueError("--web-sha256 requires an explicit --archive")
+    if archive is not None:
+        build_kit.web_release(archive, web_sha256)
     with tempfile.TemporaryDirectory(prefix="buddy-build-") as staging:
         scratch = Path(staging)
         roots = [p.resolve() for p in source_root]
@@ -237,7 +243,15 @@ def assemble(
         for name in packages:
             source = _source(locks["packages"][name], scratch, roots, fetch)
             wheels.append(_wheel(source, scratch, name))
-        return build_kit.build(wheels, archive, output, service, service_sha256, service_licenses)
+        return build_kit.build(
+            wheels,
+            archive,
+            output,
+            service,
+            service_sha256,
+            service_licenses,
+            web_sha256=web_sha256,
+        )
 
 
 def main():
@@ -252,6 +266,7 @@ def main():
         help="Parent of local clones. Repeat for additional parents.",
     )
     parser.add_argument("--archive", type=Path, help="Existing reviewed web ZIP")
+    parser.add_argument("--web-sha256", help="Trusted digest required for the 0.1.1 web ZIP")
     parser.add_argument(
         "--fetch",
         action="store_true",

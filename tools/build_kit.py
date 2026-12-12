@@ -10,6 +10,7 @@ import re
 import stat
 import sys
 import tempfile
+import tokenize
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
@@ -146,26 +147,82 @@ def _wheel(data):
     return dist, metadata["Version"], copied
 
 
-def _web_payload(archive):
+def web_release(archive, web_sha256=None):
+    """The source lock remains authoritative for the default release."""
     pin = bundle.PIN
+    if pin is None:
+        raise ValueError("No reviewed default web release")
+    if web_sha256 is not None:
+        if not isinstance(web_sha256, str) or not re.fullmatch("[0-9a-fA-F]{64}", web_sha256):
+            raise ValueError("Expected an explicit 64-digit web SHA-256")
+        web_sha256 = web_sha256.lower()
+    if archive.name == pin.filename:
+        if web_sha256 is not None and web_sha256 != pin.sha256:
+            raise ValueError("Cannot override the default web SHA-256")
+        return pin
+    if archive.name != "dcc-assistant-web-0.1.1.zip":
+        raise ValueError("Unsupported web archive name or version")
+    if web_sha256 is None or web_sha256 == pin.sha256:
+        raise ValueError("Web 0.1.1 requires its own trusted --web-sha256")
+    return bundle.Release("0.1.1", web_sha256)
+
+
+def _web_payload(archive, pin):
     with tempfile.TemporaryDirectory() as scratch:
-        staged = Path(scratch) / "web"
+        staged = Path(scratch).resolve() / "web"
         stage_web.stage(archive, staged, pin)
-        if not bundle._verify_assets(staged.resolve()):
+        if pin == bundle.PIN and not bundle._verify_assets(staged.resolve()):
             raise ValueError("Archive does not match the per-file release pins")
-        files = {
-            WEB + path.relative_to(staged).as_posix(): path.read_bytes()
-            for path in sorted(staged.rglob("*"))
-            if path.is_file()
-        }
+        files = {}
+        for path in sorted(staged.rglob("*")):
+            if path.is_symlink() or path.resolve() != path:
+                raise ValueError("Unexpected link in staged web assets")
+            if path.is_file():
+                files[path.relative_to(staged).as_posix()] = read(path, stage_web.MAX_BYTES)
     data = read(archive, stage_web.MAX_BYTES)
     if digest(data) != pin.sha256:
         raise ValueError("Archive changed during staging")
-    return files, data
+    if files.pop(".release-sha256", b"").strip() != pin.sha256.encode("ascii"):
+        raise ValueError("Incorrect web release marker")
+    assets = bundle._ASSETS
+    if pin != bundle.PIN:
+        # Derive pins from the authenticated ZIP, never from mutable staged files.
+        with zipfile.ZipFile(io.BytesIO(data)) as pack:
+            assets = {e.filename: digest(pack.read(e)) for e in pack.infolist() if not e.is_dir()}
+        required = ("index.html", "host.js", "LICENSE", "NOTICE", "legal/THIRD-PARTY-NOTICES.txt")
+        if not all(files.get(name) for name in required):
+            raise ValueError("Incomplete shared web release")
+    if {name: digest(value) for name, value in files.items()} != assets:
+        raise ValueError("Staged assets differ from per-file release pins")
+    files[".release-sha256"] = (pin.sha256 + "\n").encode("ascii")
+    return {WEB + name: value for name, value in files.items()}, data, assets
 
 
-def _package(wheels, archive, service, service_sha256, service_licenses):
-    files, raw_archive = _web_payload(archive)
+def _kit_bundle(source, pin, assets):
+    """Render only the two static pin declarations in the verified kit copy of bundle.py."""
+    lines = source.decode("utf-8").splitlines(keepends=True)
+    declarations = {
+        "PIN": "PIN: Optional[Release] = Release({!r}, {!r})\n".format(*pin),
+        "_ASSETS": "_ASSETS = " + json.dumps(assets, sort_keys=True, indent=4) + "\n",
+    }
+    # NEWLINE ends a logical statement, including multiline literals on Python 3.7.
+    tokens = tokenize.tokenize(io.BytesIO(source).readline)
+    spans = []
+    for token in tokens:
+        start, column = token.start
+        if column == 0 and token.type == tokenize.NAME and token.string in declarations:
+            end = next(t for t in tokens if t.type == tokenize.NEWLINE)
+            spans.append((start - 1, end.end[0], token.string))
+    if [name for _, _, name in spans] != list(declarations):
+        raise ValueError("Unexpected SDK release declarations")
+    for start, end, name in reversed(spans):
+        lines[start:end] = [declarations[name]]
+    return "".join(lines).encode("utf-8")
+
+
+def _package(wheels, archive, service, service_sha256, service_licenses, web_sha256):
+    pin = web_release(archive, web_sha256)
+    files, raw_archive, assets = _web_payload(archive, pin)
     distributions = {}
     for wheel in wheels:
         data = read(wheel, MAX_WHEEL)
@@ -185,8 +242,11 @@ def _package(wheels, archive, service, service_sha256, service_licenses):
             ROOT / "src/dcc_assistant_host" / name
         ):
             raise ValueError("Rebuild SDK wheel after source changes: " + name)
+    if pin != bundle.PIN:
+        module = "python/dcc_assistant_host/bundle.py"
+        files[module] = _kit_bundle(files[module], pin, assets)
     if "unreal" in hosts:
-        files["unreal/" + bundle.PIN.filename] = raw_archive
+        files["unreal/" + pin.filename] = raw_archive
     native = None
     if service is not None:
         if service.name != SERVICE or not service_licenses:
@@ -222,7 +282,7 @@ def _package(wheels, archive, service, service_sha256, service_licenses):
         "version": __version__,
         "hosts": hosts,
         "distributions": distributions,
-        "web": bundle.PIN._asdict(),
+        "web": pin._asdict(),
         "service": native,
         "files": {name: digest(value) for name, value in files.items()},
     }
@@ -230,8 +290,17 @@ def _package(wheels, archive, service, service_sha256, service_licenses):
     return files, metadata
 
 
-def build(wheels, archive, output, service=None, service_sha256=None, service_licenses=None):
-    files, meta = _package(wheels, archive, service, service_sha256, service_licenses)
+def build(
+    wheels,
+    archive,
+    output,
+    service=None,
+    service_sha256=None,
+    service_licenses=None,
+    *,
+    web_sha256=None,
+):
+    files, meta = _package(wheels, archive, service, service_sha256, service_licenses, web_sha256)
     output.parent.mkdir(parents=True, exist_ok=True)
     prefix = "DCC-Buddy/"
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
@@ -265,6 +334,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path, required=True, action="append", dest="wheels")
     parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--web-sha256", help="Trusted digest required for the 0.1.1 web ZIP")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--service", type=Path)
     parser.add_argument("--service-sha256")

@@ -50,6 +50,17 @@ class WorkspaceBuildTests(unittest.TestCase):
             dest = Path(tmp) / "release.zip"
             with self.assertRaises(ValueError):
                 builder.assemble(dest)
+            candidate = Path(tmp) / "dcc-assistant-web-0.1.1.zip"
+            with self.assertRaisesRegex(ValueError, "web-sha256"):
+                builder.assemble(dest, archive=candidate, fetch=True)
+            with self.assertRaisesRegex(ValueError, "explicit --archive"):
+                builder.assemble(dest, web_sha256="1" * 64, fetch=True)
+            with self.assertRaisesRegex(ValueError, "default web"):
+                builder.assemble(
+                    dest,
+                    archive=Path(tmp) / builder.build_kit.bundle.PIN.filename,
+                    web_sha256="1" * 64,
+                )
             dest.write_bytes(b"owned")
             with self.assertRaises(FileExistsError):
                 builder.assemble(dest, fetch=True)

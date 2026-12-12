@@ -18,6 +18,13 @@ preferences, contacts a network service or starts DCC Buddy, a GUI or a DCC.
 3. Use a trusted local Python installation. A regular user account is sufficient.
    The installer never requests elevation. A Windows studio shell that is already
    elevated may install only inside the current user's LocalAppData directory.
+   The Windows installer creates each directory with a protected access list
+   for the installing account, SYSTEM and Administrators. This lets a regular
+   editor running as the same account open the files even if Windows assigns
+   ownership to the Administrators group. The installer leaves existing
+   access lists unchanged. If an older build passes an elevated doctor check
+   but the editor cannot import the SDK or read its ZIP, install the fixed
+   build under a fresh private prefix and test it from the editor.
    Close consumers of this installation before making changes. Choose a new
    directory under an existing private local parent writable only by you.
    Keep the source and prefix separate. Do not use shared storage, redirected
@@ -70,7 +77,7 @@ even an empty directory. The following example shows the standalone layout.
 Give the separate host registration tool **`<prefix>/current/python`**.
 Keep host configuration, logs and user data outside the prefix. The installer
 preserves all listed files at their original relative paths.
-These may include Python modules and package data, `unreal/dcc-assistant-web-0.1.0.zip`,
+These may include Python modules and package data, `unreal/dcc-assistant-web-<version>.zip`,
 `launch/`, `licenses/`, `README.md` and `installer.py`. No wheel metadata is
 required. Launchers and archives are copied as data.
 
@@ -133,8 +140,11 @@ signals a command-line error. Diagnostics go to stderr.
 - Both variants include a nonempty `python/dcc_assistant_host/_web/index.html`.
   When web metadata is present, `web.sha256` must match the listed
   `python/dcc_assistant_host/_web/.release-sha256`. The manifest pins each
-  extracted asset separately. Host registration and runtime compatibility
-  checks belong to the host deployment tools.
+  extracted asset separately. For a [0.1.1 integration build](build.md#build-an-isolated-web-011-kit),
+  use the kit's own `manifest_sha256` for install and doctor. Both 0.1.0
+  and 0.1.1 use the same installer. Keep the installed SDK and its web
+  directory together when switching versions. Host registration and runtime
+  compatibility checks belong to the host deployment tools.
 - For **Desktop-only**, set `"service": null` explicitly. Omit the entire
   `python/dcc_assistant_host/_native` directory, including empty directories.
 - For **standalone**, set `service.sha256` to the lowercase SHA-256 of

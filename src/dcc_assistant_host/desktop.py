@@ -1,5 +1,6 @@
 """Native-only client for the Desktop embedded assistant contract."""
 
+import base64
 import hashlib
 import http.client
 import json
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import Counter
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
@@ -18,6 +20,11 @@ from .context import SUPPORTED_HOSTS, canonical_id
 
 _ROUTE = "/assistant/v1"
 _MAX_RESPONSE = 4 * 1024 * 1024
+_MAX_NOTE = 2048
+_MAX_TEXT = 4096
+_MAX_IMAGE = 1024 * 1024
+_TURN_FIELDS = {"referenceSessionIds", "skillIds", "attachments"}
+_DIRECTIONS = {"handoffTargetId": "targets", "handoffId": "handoffs"}
 _ACTIONS = {"openSession": "open", "createSession": "create", "send": "send", "cancel": "cancel"}
 _SERVICE = Path(__file__).resolve().parent / "_native" / "dcc-buddy-service.exe"
 _service_lock = threading.Lock()
@@ -65,6 +72,221 @@ class _DesktopRejected(RuntimeError):
         self.status = status
 
 
+def _fits(value, limit):
+    try:
+        return isinstance(value, str) and len(value.encode("utf-8")) <= limit
+    except UnicodeEncodeError:
+        return False
+
+
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _identity(row):
+    if not isinstance(row, dict):
+        return None
+    instance = canonical_id(row.get("instanceId"))
+    dcc, pid = row.get("dccType"), row.get("pid")
+    if not instance or not _nonblank(dcc) or type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return None
+    return {"instanceId": instance, "dccType": dcc, "pid": pid}
+
+
+def _label(row):
+    if not isinstance(row, dict):
+        return None
+    handle = canonical_id(row.get("id"))
+    if not handle or not _nonblank(row.get("label")) or not isinstance(row.get("detail"), str):
+        return None
+    return {"id": handle, "label": row["label"], "detail": row["detail"]}
+
+
+def _receipt(row, sender, session=None):
+    """Allow legacy summaries. New locator fields must agree with their owner and record."""
+    item = _label(row)
+    if not item:
+        return None
+    sha = row.get("sha256")
+    if (
+        not isinstance(sha, str)
+        or not re.fullmatch("[0-9a-fA-F]{64}", sha)
+        or row.get("kind", "handoff") != "handoff"
+        or canonical_id(row.get("clientId", sender)) != sender
+        or canonical_id(row.get("recordId", item["id"])) != item["id"]
+        or ("contextId" in row and not _nonblank(row["contextId"]))
+        or (session is not None and row.get("contextId", session) != session)
+    ):
+        return None
+    for field in ("sha256", "kind", "clientId", "contextId", "recordId"):
+        if field in row:
+            item[field] = row[field]
+    return item
+
+
+def _peer(row, local):
+    peer = _identity(row)
+    if peer and peer["instanceId"] != local["instanceId"] and peer["pid"] != local["pid"]:
+        return peer
+    return None
+
+
+def _target(row, local):
+    label, peer = _label(row), _peer(row, local)
+    return {**label, **peer} if label and peer else None
+
+
+def _incoming(row, local):
+    if not isinstance(row, dict) or _identity(row.get("target")) != local:
+        return None
+    source = _peer(row.get("source"), local)
+    if not source or not _fits(row.get("note"), _MAX_NOTE):
+        return None
+    item = _receipt(row, source["instanceId"])
+    if item:
+        # Older brokers included the note. Only the broker should resolve its contents.
+        item.update(source=source, target=dict(local), note="")
+    return item
+
+
+def _choices(rows, limit, project, local):
+    projected = (project(row, local) for row in rows[:limit])
+    items = [item for item in projected if item]
+    counts = Counter(item["id"] for item in items)
+    return [item for item in items if counts[item["id"]] == 1]
+
+
+def _composer(raw, local, session, handoff_version):
+    """Copy only fields from the portable composer contract to the web view."""
+
+    def limit(key, maximum):
+        value = raw.get(key)
+        return min(value, maximum) if type(value) is int and value > 0 else 0
+
+    skills = {}
+    if isinstance(raw.get("skills"), list):
+        for skill in raw["skills"]:
+            if not isinstance(skill, dict) or not _nonblank(skill.get("id")):
+                continue
+            key = skill["id"]
+            label = skill.get("label")
+            item = {"id": key, "label": label if _nonblank(label) else key}
+            if isinstance(skill.get("detail"), str):
+                item["detail"] = skill["detail"]
+            skills.setdefault(key, item)
+    result = {
+        "attachmentBytes": limit("attachmentBytes", _MAX_TEXT),
+        "imageBytes": limit("imageBytes", _MAX_IMAGE),
+        "skills": list(skills.values()),
+    }
+    if handoff_version != 1:
+        return result
+    if isinstance(raw.get("targets"), list):
+        targets = _choices(raw["targets"], 7, _target, local)
+        counts = Counter(item["instanceId"] for item in targets)
+        result["targets"] = [item for item in targets if counts[item["instanceId"]] == 1]
+    if isinstance(raw.get("handoffs"), list):
+        result["handoffs"] = _choices(raw["handoffs"], 16, _incoming, local)
+    if session:
+        receipt = _receipt(raw.get("lastHandoff"), local["instanceId"], session)
+        if receipt:
+            result["lastHandoff"] = receipt
+    return result
+
+
+def _attachment(file, text_limit, image_limit):
+    if not isinstance(file, dict) or file.keys() != {"name", "mimeType", "encoding", "data"}:
+        raise ValueError("Invalid attachment fields")
+    name, data = file["name"], file["data"]
+    if not name or not _fits(name, 255) or re.search(r"[/\\\x00-\x1f\x7f-\x9f]", name):
+        raise ValueError("Invalid attachment name")
+    if not isinstance(data, str) or not data:
+        raise ValueError("Empty or invalid attachment")
+    if file["encoding"] == "text" and file["mimeType"] == "text/plain":
+        if "\0" in data or not _fits(data, text_limit):
+            raise ValueError("Invalid UTF-8 text attachment or size")
+    elif (
+        image_limit
+        and file["encoding"] == "base64"
+        and file["mimeType"] in ("image/png", "image/jpeg", "image/webp")
+        and len(data) <= 4 * ((image_limit + 2) // 3)
+    ):
+        if not 0 < len(base64.b64decode(data, validate=True)) <= image_limit:
+            raise ValueError("Invalid image size")
+    else:
+        raise ValueError("Unsupported attachment")
+    return dict(file)
+
+
+def _selected_ids(values, available, limit):
+    if (
+        not isinstance(values, list)
+        or len(values) > limit
+        or any(not isinstance(key, str) or key not in available for key in values)
+        or len(set(values)) != len(values)
+    ):
+        raise ValueError("Invalid or unavailable composer selection")
+    return list(values)
+
+
+class _TurnOptions:
+    """Keep IDs and byte limits from one idle snapshot, independent of the mutable view."""
+
+    def __init__(self, composer, references):
+        self.references = references
+        self.skills = {item["id"] for item in composer["skills"]}
+        self.text_limit = composer["attachmentBytes"]
+        self.image_limit = composer["imageBytes"]
+        self.choices = {
+            key: {item["id"] for item in composer.get(field, [])}
+            for key, field in _DIRECTIONS.items()
+        }
+
+    def select(self, context):
+        fields = context.keys() - _TURN_FIELDS
+        if (
+            not _TURN_FIELDS.issubset(context)
+            or len(fields) > 1
+            or not fields <= self.choices.keys()
+        ):
+            raise ValueError("Invalid turn context fields")
+        result = {}
+        for key in fields:
+            handle = context[key]
+            if not isinstance(handle, str) or handle not in self.choices[key]:
+                raise ValueError("Invalid or unavailable cross-instance selection")
+            result[key] = handle
+        outgoing = "handoffTargetId" in context
+        result["referenceSessionIds"] = _selected_ids(
+            context["referenceSessionIds"], self.references, 0 if fields else 8
+        )
+        result["skillIds"] = _selected_ids(context["skillIds"], self.skills, 0 if outgoing else 1)
+        files = context["attachments"]
+        if not isinstance(files, list) or len(files) > (0 if outgoing else 8):
+            raise ValueError("Invalid attachments for this turn")
+        image_limit = 0 if fields else self.image_limit
+        result["attachments"] = []
+        for file in files:
+            item = _attachment(file, self.text_limit, image_limit)
+            if item["encoding"] == "base64":
+                image_limit = 0
+            result["attachments"].append(item)
+        return result
+
+
+def _confirm_delivery(response):
+    if isinstance(response, dict) and response.get("status") == "delivered":
+        handle, sha = response.get("handoffId"), response.get("sha256")
+        if (
+            isinstance(handle, str)
+            and canonical_id(handle) == handle
+            and isinstance(sha, str)
+            and re.fullmatch("[a-f0-9]{64}", sha)
+        ):
+            return
+    raise RuntimeError("Unable to confirm delivery. Check the receipt before retrying.")
+
+
 def desktop_endpoint():
     home = os.environ.get("CUEMESH_HOME")
     if not home:
@@ -102,14 +324,7 @@ class DesktopSession:
         if instance_id is None:
             raise ValueError("Expected a complete, nonzero instance UUID")
         self._instance = {"dccType": dcc_type, "instanceId": instance_id, "pid": os.getpid()}
-        self._port = None
-        self._grant = None
-        self._session_id = None
-        self._requested = False
-        self._next_connect = 0
-        self._run_key = None
-        self._event_cursor = -1
-        self._partial_reply = ""
+        self._reset_connection(None)
 
     def _post(self, operation, payload, timeout=10):
         if self._instance["pid"] != os.getpid():
@@ -133,7 +348,13 @@ class DesktopSession:
             if len(raw) > _MAX_RESPONSE:
                 raise RuntimeError("Desktop Assistant response is too large")
             reply = json.loads(raw)
-            if reply.get("version") != 1 or reply.get("ok") is not True:
+            if (
+                not isinstance(reply, dict)
+                or type(reply.get("version")) is not int
+                or reply["version"] != 1
+                or reply.get("ok") is not True
+                or not isinstance(reply.get("data"), dict)
+            ):
                 raise RuntimeError("Desktop Assistant response is unavailable")
             return reply["data"]
         finally:
@@ -148,40 +369,63 @@ class DesktopSession:
             raise RuntimeError("Open the Assistant again to request a new grant")
         self._requested = True
         try:
-            grant = self._post("bootstrap", {}, timeout=60).get("grant")
+            negotiated = self._post("bootstrap", {}, timeout=60)
+            grant = negotiated.get("grant")
         except (_DesktopRejected, OSError, http.client.HTTPException):
             self._requested = False
             raise
         if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
             raise RuntimeError("Desktop did not issue a valid Assistant grant")
         self._grant = grant
+        feature = negotiated.get("handoffVersion")
+        self._handoff_version = 1 if type(feature) is int and feature == 1 else None
 
     def _reset_connection(self, port):
         self._port = port
         self._grant = None
         self._session_id = None
         self._requested = False
+        self._handoff_version = None
+        self._options = None
         self._next_connect = 0
         self._run_key = None
         self._event_cursor = -1
         self._partial_reply = ""
 
     def _snapshot(self):
-        snapshot = self._post("getSnapshot", {"sessionId": self._session_id})
+        selection = {"sessionId": self._session_id}
+        if self._handoff_version == 1:
+            selection["handoffVersion"] = 1
+        snapshot = self._post("getSnapshot", selection)
         runs = snapshot["runs"]
         latest = runs[-1] if runs else None
         status = latest["status"] if latest else None
         active = status in {"queued", "running", "retry_wait", "cancel_requested"}
         view = {key: snapshot[key] for key in ("agent", "sessions", "sessionId", "messages")}
+        agent = view["agent"]["id"]
+        sessions = {
+            row["id"]
+            for row in view["sessions"]
+            if row.get("agent_id") == agent and _nonblank(row.get("id"))
+        }
+        selected = self._session_id
+        current = selected == view["sessionId"] and selected in sessions
         view.update(
             connected=True,
             instanceId=self._instance["instanceId"],
             canCreate=True,
-            canSend=bool(self._session_id and not active),
+            canSend=current and not active,
             canCancel=active and status != "cancel_requested",
         )
-        if "composer" in snapshot:
-            view["composer"] = snapshot["composer"]
+        if isinstance(snapshot.get("composer"), dict):
+            view["composer"] = _composer(
+                snapshot["composer"],
+                self._instance,
+                selected if current else None,
+                self._handoff_version,
+            )
+            if view["canSend"]:
+                self._options = _TurnOptions(view["composer"], sessions - {selected})
         if active:
             view["pending"] = self._pending_turn(latest["runKey"], view["messages"])
         elif status == "failed":
@@ -210,8 +454,40 @@ class DesktopSession:
             "userMessageId": user.get("id"),
         }
 
+    def _send(self, intent):
+        text = intent.get("text")
+        if not _nonblank(text):
+            raise ValueError("Expected nonempty turn text")
+        payload = {"sessionId": self._session_id, "text": text.strip(), "requestId": str(uuid4())}
+        outgoing = False
+        if "context" in intent:
+            context = intent["context"]
+            if not isinstance(context, dict):
+                raise ValueError("Invalid turn context")
+            if _DIRECTIONS.keys() & context.keys() and self._handoff_version != 1:
+                raise RuntimeError("This connection does not support cross-instance references")
+            if self._options is None:
+                raise RuntimeError("No current composer selections are available")
+            payload["context"] = self._options.select(context)
+            outgoing = "handoffTargetId" in context
+        if "\0" in text or not _fits(payload["text"], _MAX_NOTE if outgoing else 16 * 1024):
+            raise ValueError("Invalid turn text or UTF-8 size")
+        response = self._post("send", payload)
+        if outgoing:
+            _confirm_delivery(response)
+
     def call(self, intent):
+        try:
+            return self._dispatch(intent)
+        except _DesktopRejected as error:
+            if error.status == 401:
+                self._reset_connection(self._port)
+            raise
+
+    def _dispatch(self, intent):
         action = intent["type"]
+        if action == "read":
+            self._options = None
         if action == "read" or self._grant is not None:
             try:
                 port = desktop_endpoint()
@@ -230,20 +506,17 @@ class DesktopSession:
             except ConnectionRefusedError:
                 _start_packaged_service()
                 raise
-            except _DesktopRejected as error:
-                if error.status == 401:
-                    self._reset_connection(self._port)
-                raise
         if self._grant is None:
             raise RuntimeError("The Assistant is disconnected")
         if action in ("send", "cancel") and (
             not self._session_id or intent.get("sessionId") != self._session_id
         ):
             raise RuntimeError("The selected Assistant conversation changed")
-        payload = {key: value for key, value in intent.items() if key != "type"}
         if action == "send":
-            payload["requestId"] = str(uuid4())
+            return self._send(intent)
+        payload = {key: value for key, value in intent.items() if key != "type"}
         response = self._post(_ACTIONS[action], payload)
+        self._options = None
         if action == "createSession":
             self._session_id = response["sessionId"]
         elif action == "openSession":
@@ -258,4 +531,6 @@ class DesktopSession:
             pass
         finally:
             self._grant = None
+            self._handoff_version = None
+            self._options = None
             self._session_id = None

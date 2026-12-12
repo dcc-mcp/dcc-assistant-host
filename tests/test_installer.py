@@ -41,6 +41,59 @@ def snapshot(folder):
 
 
 class TestInstaller(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows directory permissions")
+    def test_private_directories_grant_the_installer_user_even_when_owner_is_a_group(self):
+        import ctypes
+        from ctypes import wintypes as win
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        security = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel.LocalFree.argtypes = [win.LPVOID]
+        kernel.LocalFree.restype = win.LPVOID
+        user = installer._windows_user_sid(kernel, security)
+        get = security.GetFileSecurityW
+        get.argtypes = [win.LPCWSTR, win.DWORD, win.LPVOID, win.DWORD, ctypes.POINTER(win.DWORD)]
+        convert = security.ConvertSecurityDescriptorToStringSecurityDescriptorW
+        convert.argtypes = [
+            win.LPVOID,
+            win.DWORD,
+            win.DWORD,
+            ctypes.POINTER(win.LPWSTR),
+            win.LPVOID,
+        ]
+
+        def dacl(path):
+            size = win.DWORD()
+            get(str(path), 4, None, 0, ctypes.byref(size))
+            self.assertGreater(size.value, 0)
+            buf = ctypes.create_string_buffer(size.value)
+            self.assertTrue(get(str(path), 4, buf, size, ctypes.byref(size)))
+            out = win.LPWSTR()
+            self.assertTrue(convert(buf, 1, 4, ctypes.byref(out), None))
+            try:
+                return out.value
+            finally:
+                kernel.LocalFree(out)
+
+        self.install(self.pin)
+        for folder in (
+            self.prefix,
+            self.current,
+            self.current / CORE,
+            (self.current / ENTRY).parent,
+        ):
+            acl = dacl(folder)
+            self.assertTrue(acl.startswith("D:P"), acl)
+            self.assertIn("(A;OICI;FA;;;{})".format(user), acl)
+            self.assertEqual(acl.count("(A;"), 3)
+            self.assertIn("(A;OICI;FA;;;SY)", acl)
+            self.assertIn("(A;OICI;FA;;;BA)", acl)
+        self.assertIn(user, dacl(self.current / ENTRY))
+        previous = dacl(self.current)
+        with self.assertRaises(FileExistsError):
+            installer._mkdir_private(self.current)
+        self.assertEqual(dacl(self.current), previous)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -212,6 +265,32 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(self.prefix.exists())
         self.assertTrue(self.manifest.is_file())
         self.cli("doctor", ok=False)
+        self.assertFalse(self.prefix.exists())
+
+    def test_switch_web_releases_with_independent_pins(self):
+        old = self.build("old", standalone=False)
+        self.install(old)
+        web = {"version": "0.1.1", "sha256": digest(b"new zip")}
+        self.data["web"] = web
+        for name, data in {
+            MARKER: (web["sha256"] + "\n").encode("ascii"),
+            ENTRY: b"<html>new entry</html>",
+            "unreal/dcc-assistant-web-0.1.1.zip": b"new zip",
+        }.items():
+            path = self.source / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(data)
+            self.data["files"][name] = digest(data)
+        new = self.write_manifest()
+        self.assertEqual(self.install(new)["previous"], old)
+        self.assertEqual(self.install(new)["action"], "unchanged")
+        self.cli("doctor", "--manifest-sha256", new)
+        self.cli("doctor", "--manifest-sha256", old, ok=False)
+        self.cli("rollback")
+        self.cli("doctor", "--manifest-sha256", old)
+        self.cli("rollback")
+        self.cli("doctor", "--manifest-sha256", new)
+        self.cli("uninstall")
         self.assertFalse(self.prefix.exists())
 
     def test_upgrade_keeps_one_previous_and_rollback_swaps_offline(self):
