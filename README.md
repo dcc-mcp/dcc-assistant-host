@@ -2,6 +2,14 @@
 
 One Python bridge for the DCC Buddy panel in Maya, Houdini, 3ds Max, Blender and Unreal Editor. The host adapter owns the window. [AuroraView](https://github.com/try-auroraview/auroraview) renders the reviewed [DCC Assistant](https://github.com/dcc-mcp/dcc-assistant) web package. DCC-MCP Desktop or the local DCC Buddy service verifies the caller and manages the session.
 
+## Unified preview
+
+For the current 0.1.5 web bundle, use the [locked build](docs/build.md#build-the-unified-agent-ui).
+The SDK supports local dictation, optional Code projects, streaming progress,
+safe reconnection and explicit Maya inspection. The default wheel remains
+pinned to the baseline until a selected kit is assembled. See the
+[host requirements](docs/quickstart.md#connect-a-host) before installation.
+
 ## Choose an entry point
 
 | Host | What to install | Window owner |

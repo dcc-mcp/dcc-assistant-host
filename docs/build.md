@@ -16,6 +16,41 @@ $python = ".\.venv\Scripts\python.exe"
 & $python -m pip install build==1.6.1 setuptools==84.2.1 wheel==0.48.0 hatchling==1.33.0
 ```
 
+### Build the unified Agent UI
+
+Select web 0.1.5 for the current composer, local voice input, Code workspaces,
+responsive transcript and scoped editor reconnection. The lock pins the exact
+web source, the reviewed ZIP and the matching Unreal adapter. Each target
+uses the same archive. Omit the host argument for all five editor entry points.
+
+```powershell
+& $python -I -B tools/build_workspace.py --fetch --web-version 0.1.5 --output dcc-buddy-015.zip
+& $python -I -B tools/build_workspace.py --fetch --host maya --web-version 0.1.5 --output maya-015.zip
+```
+
+For an offline build, supply the matching local clones and ZIP. The archive
+SHA-256 is `359c3cb7a74d47ee159374e0f22d1c0b0f08036abfe11e4f459546f80b050c6b`.
+The 0.1.3 and 0.1.4 locks remain available for earlier integrations.
+
+```powershell
+& $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.5 --archive "$release\dcc-assistant-web-0.1.5.zip" --output offline-015.zip
+```
+
+The matching [Desktop broker](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/6c85f40624915faabfec8fbf1f471fe27491daa6)
+and [Maya adapter](https://github.com/dcc-mcp/dcc-mcp-maya/commit/1f0cf66eed17fe84513fa0bb753c14227f08feb2)
+are pinned as native inputs. Use the [AuroraView staging guide](auroraview-runtime.md)
+for the host Python ABI. The 4.18 Unreal companion needs a separate native
+build. The Python launcher targets UE 5.5.
+
+When the local broker exits, the host invalidates its grant and continues
+read-only discovery. After a restart it obtains a fresh grant, including
+when the operating system reuses a TCP port. A user may recover an
+unsent text draft in an empty replacement conversation. Files, workspace
+permissions, voice input and requests are never replayed. To reproduce
+the integration test, close only the isolated broker, leave Maya open,
+and compare the registration, grant rotation and session list after the
+next successful read. Keep tokens out of logs.
+
 ### Build an isolated web 0.1.1 kit
 
 Build the **0.1.1 handoff candidate** for all five hosts in one command. The lock supplies the web revision, ZIP SHA-256 and matching Unreal wheel source.

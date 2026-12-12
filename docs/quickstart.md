@@ -78,6 +78,32 @@ root = Path(os.environ["LOCALAPPDATA"]) / "DCC-Buddy" / "current"
 runpy.run_path(str(root / "launch" / "open_maya.py"))
 ```
 
+## Using the unified composer
+
+For web 0.1.5 and a matching broker, the project picker appears in Code mode
+after selecting a conversation. Start without a folder or choose one with the
+native picker. The project remains local to this session. Only a small list of
+permitted entry names accompanies a Code turn. Selecting a project does not
+authorize source edits. You can still attach a specific text file or an image.
+
+A voice button appears when the broker advertises an installed local recognizer.
+Start listening deliberately. Stop to put the last transcript in the draft, or
+cancel to discard it. Review the draft before sending. The read-aloud action
+uses a local voice when available. Realtime call settings stay in Desktop.
+
+A compatible Maya adapter exposes read-only scene structure and model
+inspection. Select a single target or supply its exact path. A structural
+check can include a field and its upstream and downstream connections. The
+seven mesh projections carry no information about materials or lighting.
+Only the separately identified viewport sample contains actual viewport pixels.
+
+If Desktop closes, keep the panel open. The next successful read after service
+discovery negotiates a new grant for this same editor. The panel cannot reuse
+a stale selection or retry an earlier send. Restore unsent text explicitly
+into an empty replacement conversation. Reattach files and select the
+workspace again. If the host process or its registration changed, use the
+panel belonging to that new registration.
+
 ## Verify and remove
 
 In an isolated scene, create a conversation and choose the current-scene inspection action. Check the returned scene and match its tool receipt to the original host PID and full registered UUID. The installer verifies file integrity only. A successful doctor check does not verify a license, render a view, authenticate a provider or grant access to a scene.

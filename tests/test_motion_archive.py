@@ -151,8 +151,11 @@ class MotionTests(unittest.TestCase):
         with patch.object(motion, "MEMBERS", 2):
             for path in ["HOST.JS", "CON.txt", "x:stream", "../x", "a//x", "x.", "x\0.txt"]:
                 with self.subTest(path=path), self.assertRaisesRegex(ValueError, "member"):
-                    motion._manifest([entry, zipfile.ZipInfo(path)], 2, 1)
+                    invalid = zipfile.ZipInfo(path)
+                    invalid.file_size = 0
+                    motion._manifest([entry, invalid], 2, 1)
             link = zipfile.ZipInfo("assets/link")
+            link.file_size = 0
             link.external_attr = stat.S_IFLNK << 16
             with self.assertRaisesRegex(ValueError, "member"):
                 motion._manifest([entry, link], 2, 1)

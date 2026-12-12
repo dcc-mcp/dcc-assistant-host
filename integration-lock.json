@@ -19,6 +19,49 @@
           "revision": "a4a6c30a22762a831f442b33f6d9aa29ba106073"
         }
       }
+    },
+    "0.1.3": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "05749ee0b635929a2712355b15c56d76502579c9",
+        "sha256": "0be873bd9c1d5becd4339439bac81d52848948811716697ebc82cb3dd665c58f"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "71131f1748c9a4f6927967d247b5b3c5d873aa89"
+        }
+      }
+    },
+    "0.1.4": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "dc1f1f3f5cec4e9b66c3c7ac3a8111cb3215637a",
+        "sha256": "8c592159d74a75b031f5ae426ba5d88dbab0b13b3945d411d580aaa486d3a937"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "71131f1748c9a4f6927967d247b5b3c5d873aa89"
+        }
+      }
+    },
+    "0.1.5": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "75c0b23ab259bb20c20b8572b69f12a89fe16bda",
+        "sha256": "359c3cb7a74d47ee159374e0f22d1c0b0f08036abfe11e4f459546f80b050c6b"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "71131f1748c9a4f6927967d247b5b3c5d873aa89"
+        },
+        "maya-assistant": {
+          "repo": "dcc-mcp/maya-assistant",
+          "revision": "617e32985cb258ef7806518c9909d54dc3dc7e78"
+        }
+      }
     }
   },
   "packages": {
@@ -62,11 +105,11 @@
   "native": {
     "desktop": {
       "repo": "dcc-mcp/dcc-mcp-desktop",
-      "revision": "c8df06c6c6d44ffeeeae142c8e72393130f53491"
+      "revision": "6c85f40624915faabfec8fbf1f471fe27491daa6"
     },
     "maya-adapter": {
       "repo": "dcc-mcp/dcc-mcp-maya",
-      "revision": "a9b13d0a1f7b178e750eb085eded1d8e7b987b96"
+      "revision": "1f0cf66eed17fe84513fa0bb753c14227f08feb2"
     },
     "maya-core": {
       "repo": "dcc-mcp/dcc-mcp-core",
@@ -95,7 +138,7 @@
     },
     "auroraview-qt": {
       "repo": "try-auroraview/auroraview",
-      "revision": "b8e1c6d72bf95b83a76bc43adc5236f72425588c"
+      "revision": "158709df90e5080764cf5b7c84d0f21039224310"
     },
     "auroraview-ffi": {
       "repo": "try-auroraview/auroraview",

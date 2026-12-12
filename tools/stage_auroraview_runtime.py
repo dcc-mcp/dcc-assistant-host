@@ -1,4 +1,4 @@
-"""Stage AuroraView 0.5.17 Win64 with exactly four pinned Python files from PR 580."""
+"""Stage AuroraView 0.5.17 Win64 with the reviewed PR 580 and 582 integration."""
 
 import argparse
 import csv
@@ -23,9 +23,9 @@ finally:
 
 REPO = "https://github.com/try-auroraview/auroraview"
 RELEASE = "c3f4ba27d00fe8b64735c0da7708ede5ec54e3fd"
-PR = "b8e1c6d72bf95b83a76bc43adc5236f72425588c"
+PR = "158709df90e5080764cf5b7c84d0f21039224310"
 VERSION = "0.5.17"
-LOCAL = VERSION + "+pr580." + PR[:12]
+LOCAL = VERSION + "+buddy." + PR[:12]
 FORMAT = "private-auroraview-runtime-v1"
 DIST = f"auroraview-{VERSION}.dist-info/"
 NATIVE = "auroraview/_core.pyd"
@@ -44,19 +44,28 @@ WHEELS = {
 # Exact allowlist of sorted, NUL-delimited paths shared by the two release wheels.
 LAYOUT = "47e4cb50c49285e4b9481c739e2d4665518a67e74c0688abb36e6c93c28e66a4"
 RELEASE_SHA = "c93f3a398fc67d53ecab0ed1873aee20647f77512a0fbf0fc7cef9d17d1eab23"
-PR_SHA = "01ed11e17f62b16a69159997ada6e58dc4a8099b6b80ebb7862b96aa3d35ba96"
+PR_SHA = "402d58d580c6a4a2682dc8333dbd2d03994f34dcdbbe697574a94c1c076604d1"
 PATCH = {
     "auroraview/adapter/__init__.py": (
         "df8f4b0355e36fa8858b1eaa4c09d39c1db17ebf0ae41c018123fb1b0046331b"
     ),
-    "auroraview/integration/qt/lifecycle.py": (
-        "91231003b9b1dc8ea813a51689037070c5d45ea8903ce14780d0f6d1127cc1e5"
+    "auroraview/integration/qt/_core.py": (
+        "8728890d0d5d108adac7c8b1a608b186e4edbdc3fbf87eaa40f16cfbf5c618e2"
     ),
     "auroraview/integration/qt/embedding.py": (
-        "33c5f4bcacb61a4c986e9cc6b94d6cfa9633c73bedefbbb77552fb0fe373eb32"
+        "648645146049fc03e11552987a632658f7b04d0740a9e62c13fff4293d958a1e"
+    ),
+    "auroraview/integration/qt/event_processor.py": (
+        "bafdb422f36e27fb8e8a22bdc54f240ee05027700ab34e1cac225d009f4cd58a"
+    ),
+    "auroraview/integration/qt/lifecycle.py": (
+        "acb342b821659442aeea7bec852ed813ae14590c510c5e4491fe5b8e71ace044"
     ),
     "auroraview/integration/qt/platforms/win.py": (
         "b2abdac2affa3553901e24d3fc50def614119ffd21f8ca1ba3748394be3de67e"
+    ),
+    "auroraview/utils/thread_dispatcher/backends/houdini.py": (
+        "2216d9b8eee82b80abfcaee35c232d42410461dc90e9ff3f9cfced54407b30e0"
     ),
 }
 
@@ -111,7 +120,7 @@ def _assemble(files, replacements):
     active = {name: data for name, data in files.items() if name.startswith("auroraview/")}
     active.update(replacements)
     local = f"auroraview-{LOCAL}.dist-info/"
-    # Preserve the release requirements and extras. The PR predates the version bump.
+    # Preserve the release requirements and extras. Keep the official native wheel metadata.
     old = f"\nVersion: {VERSION}\n".encode()
     metadata = files[DIST + "METADATA"]
     shared._require(old in metadata, "Missing release version header")
@@ -194,7 +203,7 @@ def stage(wheel, core_repo, target_python, output):
             **WHEELS[tag]._asdict(),
         },
         "source": {
-            "pr": 580,
+            "pull_requests": [580, 582],
             "commit": PR,
             "commit_sha256": PR_SHA,
             "files": shared._inventory({"python/" + k: v for k, v in replacements.items()}),

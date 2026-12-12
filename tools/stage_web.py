@@ -42,19 +42,35 @@ def stage(archive, destination, pin):
     if archive.name != pin.filename or archive.stat().st_size > MAX_BYTES:
         raise ValueError("Incorrect archive name or size")
     limit = min(MAX_BYTES, 8 * 1024 * 1024)
-    installed = pin is bundle.PIN and pin in (motion_archive.MOTION, motion_archive.STREAM)
-    stream_input = pin is motion_archive.STREAM
-    if installed or stream_input:
-        size = motion_archive.STREAM_SIZE if pin == motion_archive.STREAM else motion_archive.SIZE
+    editions = (
+        (motion_archive.MOTION, motion_archive.SIZE, None),
+        (motion_archive.UNIFIED, motion_archive.UNIFIED_SIZE, motion_archive._build_unified_files),
+        (motion_archive.STREAM, motion_archive.STREAM_SIZE, motion_archive._build_stream_files),
+        (
+            motion_archive.WORKSPACE,
+            motion_archive.WORKSPACE_SIZE,
+            motion_archive._build_workspace_files,
+        ),
+    )
+    installed = False
+    reader = None
+    for reviewed, size, candidate_reader in editions:
+        if pin is bundle.PIN and pin == reviewed:
+            installed = True
+        elif pin is reviewed and candidate_reader is not None:
+            reader = candidate_reader
+        else:
+            continue
         limit = min(MAX_BYTES, size)
+        break
     with archive.open("rb") as source:
         blob = source.read(limit + 1)
     if len(blob) > limit or hashlib.sha256(blob).hexdigest() != pin.sha256:
         raise ValueError("Archive SHA-256 mismatch")
     if installed:
         motion_archive.read_pinned(archive, pin)
-    elif stream_input:
-        motion_archive._build_stream_files(archive)
+    elif reader is not None:
+        reader(archive)
     with tempfile.TemporaryDirectory(dir=str(destination.parent)) as scratch:
         out = Path(scratch) / "web"
         out.mkdir()

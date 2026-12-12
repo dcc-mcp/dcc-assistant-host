@@ -22,6 +22,18 @@ STREAM = bundle.Release("0.1.3", "0be873bd9c1d5becd4339439bac81d5284894881171669
 STREAM_SIZE = 19_050_347
 STREAM_MEMBERS = 110
 STREAM_EXPANDED = 20_075_293
+WORKSPACE = bundle.Release(
+    "0.1.4", "8c592159d74a75b031f5ae426ba5d88dbab0b13b3945d411d580aaa486d3a937"
+)
+WORKSPACE_SIZE = 19_053_200
+WORKSPACE_MEMBERS = 110
+WORKSPACE_EXPANDED = 20_084_752
+UNIFIED = bundle.Release(
+    "0.1.5", "359c3cb7a74d47ee159374e0f22d1c0b0f08036abfe11e4f459546f80b050c6b"
+)
+UNIFIED_SIZE = 19_657_328
+UNIFIED_MEMBERS = 110
+UNIFIED_EXPANDED = 20_729_031
 _DEVICE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
 
 
@@ -89,14 +101,30 @@ def _build_stream_files(archive):
     return _verified_files(archive, STREAM, STREAM_SIZE, STREAM_MEMBERS, STREAM_EXPANDED)
 
 
+def _build_workspace_files(archive):
+    """Validate the workspace release before the kit writes its per-file pins."""
+    return _verified_files(
+        archive, WORKSPACE, WORKSPACE_SIZE, WORKSPACE_MEMBERS, WORKSPACE_EXPANDED
+    )
+
+
+def _build_unified_files(archive):
+    """Authenticate the shared Agent UI release before generating the offline kit."""
+    return _verified_files(archive, UNIFIED, UNIFIED_SIZE, UNIFIED_MEMBERS, UNIFIED_EXPANDED)
+
+
 def read_pinned(archive, release):
-    """Only exact installed releases may use the larger resource budget."""
+    """Require both the installed release and its verified asset inventory."""
     if release is not bundle.PIN or type(release) is not bundle.Release:
         raise ValueError("Archive too large for this SDK release (size limit)")
     if release == MOTION:
         files = _candidate_files(archive)
     elif release == STREAM:
         files = _build_stream_files(archive)
+    elif release == WORKSPACE:
+        files = _build_workspace_files(archive)
+    elif release == UNIFIED:
+        files = _build_unified_files(archive)
     else:
         raise ValueError("Archive too large for this SDK release (size limit)")
     if {name: hashlib.sha256(data).hexdigest() for name, data in files.items()} != bundle._ASSETS:

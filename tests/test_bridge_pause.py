@@ -1,5 +1,7 @@
 """Bounded recovery when a paused embedded WebView misses collect replies."""
 
+import shutil
+import subprocess
 import sys
 import threading
 import unittest
@@ -35,6 +37,67 @@ class PausedBridgeTests(unittest.TestCase):
 
     def submit(self, intent=None):
         return self.bridge.submit(intent or {"type": "read"}, self.nonce)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node for bootstrap syntax checking")
+    def test_both_full_documents_compile_with_all_regexes_preserved(self):
+        for packaged in (True, False):
+            script = self.bridge.bootstrap_script(packaged_document=packaged)
+            self.assertNotIn("DICTATION_UUID_RE", script)
+            subprocess.run(
+                [shutil.which("node"), "--check", "-"],
+                input=script.encode("utf-8"),
+                timeout=15,
+                check=True,
+            )
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node for the JS bridge contract")
+    def test_only_unadmitted_reads_are_retried_after_registration_refresh(self):
+        script = self.bridge.bootstrap_script()
+        invoke = script[script.index("  const invoke =") : script.index("  const progress =")]
+        # Evaluate the actual transport function alone, without an editor or WebView.
+        harness = r"""
+const assert = require('node:assert/strict');
+const entry='local-entry',nonce='sample';
+const window={location:{href:entry}};
+let submits=0, collects=0, delays=0, admitted=false, moved=false;
+const api={call:async (op,args)=>{
+  if(op==='assistant.submit'){
+    submits++;
+    return admitted || submits>1 ? 'ticket' : null;
+  }
+  assert.equal(op,'assistant.collect');
+  collects++;
+  return admitted ? {status:'failed'} : {status:'ok',value:42};
+}};
+const sleep=async delay=>{
+  assert.equal(delay,180); delays++;
+  if(moved) window.location.href='unrelated';
+};
+"""
+        checks = r"""
+(async()=>{
+  assert.equal(await invoke({type:'read'}),42);
+  assert.deepEqual([submits,collects,delays],[2,1,1]);
+  for(const type of ['send','createSession','cancel','openSession','progress',
+                     'chooseWorkspace','clearWorkspace']){
+    submits=collects=delays=0;
+    await assert.rejects(invoke({type}));
+    assert.deepEqual([submits,collects,delays],[1,0,0]);
+  }
+  submits=collects=delays=0; admitted=true;
+  await assert.rejects(invoke({type:'read'}));
+  assert.deepEqual([submits,collects,delays],[1,1,0]);
+  submits=collects=delays=0; admitted=false; moved=true;
+  await assert.rejects(invoke({type:'read'}));
+  assert.deepEqual([submits,collects,delays],[1,0,1]);
+})().catch(err=>{console.error(err);process.exitCode=1;});
+"""
+        subprocess.run(
+            [shutil.which("node"), "-"],
+            input=(harness + invoke + checks).encode("utf-8"),
+            check=True,
+            timeout=15,
+        )
 
     def test_paused_document_can_reconcile_after_losing_four_read_callbacks(self):
         tickets = [self.submit() for _ in range(4)]

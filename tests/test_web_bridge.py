@@ -90,3 +90,48 @@ class TestDocumentGate(unittest.TestCase):
                 {"type": "progress", "sessionId": "s", "runKey": "r", "extra": 1}, bridge._nonce
             )
         )
+
+    def test_bootstrap_exposes_optional_workspace_actions_without_a_fake_button(self):
+        identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
+        context = Mock(return_value=SimpleNamespace(dcc="maya", instance_id=identity))
+        view = Mock(current_url="", is_loading=False)
+        bridge = WebBridge(view, "", identity, context, context, "maya")
+        self.addCleanup(bridge.close)
+        bridge.install()
+        self.assertTrue(bridge.ready(bridge._nonce))
+
+        script = bridge.bootstrap_script()
+        self.assertIn("chooseWorkspace,", script)
+        self.assertIn("clearWorkspace,", script)
+        self.assertIn("{type: 'chooseWorkspace', sessionId}", script)
+        self.assertIn("{type: 'clearWorkspace', sessionId, workspaceId}", script)
+        self.assertNotIn("localStorage", script)
+        self.assertTrue(bridge.submit({"type": "chooseWorkspace", "sessionId": "s"}, bridge._nonce))
+        self.assertTrue(
+            bridge.submit(
+                {"type": "clearWorkspace", "sessionId": "s", "workspaceId": "w"}, bridge._nonce
+            )
+        )
+        self.assertIsNone(
+            bridge.submit(
+                {
+                    "type": "clearWorkspace",
+                    "sessionId": "s",
+                    "workspaceId": "w",
+                    "path": "C:/",
+                },
+                bridge._nonce,
+            )
+        )
+        self.assertTrue(
+            bridge.submit(
+                {"type": "progress", "sessionId": "s", "runKey": "r", "attempt": 2},
+                bridge._nonce,
+            )
+        )
+        self.assertIsNone(
+            bridge.submit(
+                {"type": "progress", "sessionId": "s", "runKey": "r", "attempt": -1},
+                bridge._nonce,
+            )
+        )

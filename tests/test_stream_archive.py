@@ -81,11 +81,10 @@ class StreamReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory"):
             motion._manifest([entry], motion.STREAM_MEMBERS, motion.STREAM_EXPANDED)
         with self.assertRaisesRegex(ValueError, "member"):
-            motion._manifest(
-                [zipfile.ZipInfo("index.html"), zipfile.ZipInfo("CON.txt")],
-                2,
-                0,
-            )
+            members = [zipfile.ZipInfo("index.html"), zipfile.ZipInfo("CON.txt")]
+            for item in members:
+                item.file_size = 0
+            motion._manifest(members, 2, 0)
 
     def test_stream_stage_requires_exact_archive_and_per_file_pins(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -130,6 +129,27 @@ class RealStreamFixtureTests(unittest.TestCase):
     """The reviewed 0.1.3 ZIP is read-only; no member code is imported or executed."""
 
     ARCHIVE = Path(os.environ.get("DCC_BUDDY_TEST_STREAM_ARCHIVE", ""))
+    WORKSPACE_ARCHIVE = Path(os.environ.get("DCC_BUDDY_TEST_WORKSPACE_ARCHIVE", ""))
+
+    @unittest.skipUnless(WORKSPACE_ARCHIVE.is_file(), "workspace ZIP is not configured")
+    def test_workspace_archive_has_independent_pins_and_only_installed_files_are_readable(self):
+        archive = self.WORKSPACE_ARCHIVE
+        pin = motion.WORKSPACE
+        self.assertIs(build_kit.web_release(archive, pin.sha256), pin)
+        with self.assertRaises(ValueError):
+            build_kit.web_release(archive, motion.STREAM.sha256)
+        with self.assertRaises(ValueError):
+            motion.read_pinned(archive, pin)
+        files, raw, digests = build_kit._web_payload(archive, pin)
+        self.assertEqual(len(raw), motion.WORKSPACE_SIZE)
+        self.assertEqual(len(files), motion.WORKSPACE_MEMBERS + 1)
+        self.assertEqual(len(digests), motion.WORKSPACE_MEMBERS)
+        with patch.multiple(bundle, PIN=pin, _ASSETS=digests):
+            self.assertEqual(len(motion.read_pinned(archive, bundle.PIN)), len(digests))
+            with patch.object(bundle, "_ASSETS", {}), self.assertRaisesRegex(
+                ValueError, "per-file"
+            ):
+                motion.read_pinned(archive, bundle.PIN)
 
     @unittest.skipUnless(ARCHIVE.is_file(), "reviewed 0.1.3 ZIP is not present")
     def test_exact_archive_generates_pins_and_verifies_every_asset(self):
@@ -189,8 +209,39 @@ class ExactPinBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_kit.web_release(Path("dcc-assistant-web-0.1.3.zip"), "0" * 64)
 
-    def test_workspace_choice_exists_without_a_placeholder_lock_entry(self):
+    def test_released_sources_are_locked_together_with_compatible_unreal(self):
         locks = json.loads(build_workspace.LOCK.read_bytes())
-        self.assertNotIn("0.1.3", locks["web_variants"])
+        for expected in (motion.STREAM, motion.WORKSPACE, motion.UNIFIED):
+            web, release, packages = build_workspace._locked_inputs(
+                locks, None, expected.version, None
+            )
+            self.assertEqual(expected, release)
+            self.assertEqual(web["sha256"], expected.sha256)
+            self.assertRegex(web["revision"], r"^[a-f0-9]{40}$")
+            self.assertNotEqual(packages["unreal-assistant"], locks["packages"]["unreal-assistant"])
+            with self.assertRaises(ValueError):
+                build_workspace._locked_inputs(locks, None, expected.version, "1" * 64)
         with self.assertRaisesRegex(ValueError, "No locked"):
-            build_workspace._locked_inputs(locks, None, "0.1.3", None)
+            build_workspace._locked_inputs(locks, None, "0.1.99", None)
+
+    @unittest.skipUnless(
+        Path(os.environ.get("DCC_BUDDY_TEST_UNIFIED_ARCHIVE", "")).is_file(),
+        "unified ZIP is not configured",
+    )
+    def test_unified_release_validates_the_exact_zip_and_installation(self):
+        archive = Path(os.environ["DCC_BUDDY_TEST_UNIFIED_ARCHIVE"])
+        release = build_kit.web_release(archive, motion.UNIFIED.sha256)
+        self.assertIs(release, motion.UNIFIED)
+        with self.assertRaises(ValueError):
+            build_kit.web_release(archive, motion.WORKSPACE.sha256)
+        files, raw, digests = build_kit._web_payload(archive, release)
+        self.assertEqual(len(raw), motion.UNIFIED_SIZE)
+        self.assertEqual(len(files), motion.UNIFIED_MEMBERS + 1)
+        self.assertEqual(len(digests), motion.UNIFIED_MEMBERS)
+        with patch.multiple(bundle, PIN=release, _ASSETS=digests):
+            checked = motion.read_pinned(archive, bundle.PIN)
+            self.assertEqual(sum(map(len, checked.values())), motion.UNIFIED_EXPANDED)
+            with patch.object(bundle, "_ASSETS", {}), self.assertRaisesRegex(
+                ValueError, "per-file"
+            ):
+                motion.read_pinned(archive, bundle.PIN)
