@@ -1,4 +1,4 @@
-"""Stage a private Win64 Maya Core runtime from a release wheel and pinned Git objects."""
+"""Stage a verified Win64 Core wheel, optionally with the pinned Maya overlay."""
 
 import argparse
 import base64
@@ -427,7 +427,10 @@ def verify(root, sha256):
     raw = _read(root / MANIFEST, 1024 * 1024)
     _require(_sha(raw) == sha256, "Manifest SHA-256 mismatch")
     manifest = json.loads(raw)
-    _require(manifest["format"] == "private-maya-core-v1", "Unknown manifest format")
+    _require(
+        manifest["format"] in ("private-maya-core-v1", "private-core-wheel-v1"),
+        "Unknown manifest format",
+    )
     _verify_tree(root, {**manifest["files"], **_inventory({MANIFEST: raw})})
     return manifest
 
@@ -458,17 +461,48 @@ def _publish(destination, payload, manifest):
 
 
 def stage(wheel, core_repo, target_python, output):
+    """Stage the Maya variant. Never silently fall back if the overlay is missing."""
+    _require(core_repo is not None, "Missing Core repository for Maya")
+    return _stage(wheel, target_python, output, core_repo)
+
+
+def stage_official(wheel, target_python, output):
+    """Keep the released package, notices and original RECORD byte-for-byte."""
+    return _stage(wheel, target_python, output, None)
+
+
+def _stage(wheel, target_python, output, core_repo):
     output = _local(output)
     _require(not os.path.lexists(output), "Output must be a new private directory")
     _require(target_python in TARGETS, "Unsupported target CPython version")
     tag = TARGETS[target_python]
     wheel = _local(wheel)
     files = _read_wheel(wheel, tag)
-    sources = _read_sources(_local(core_repo), output.parent, files)
-    version = VERSION + "+maya." + COMMIT[:12]
-    payload = _runtime(files, sources, version)
+    if core_repo is None:
+        # This import root does not implement pip's data-directory relocation.
+        _require(
+            all(name.startswith((PACKAGE, DIST)) for name in files),
+            "Unexpected release wheel layout",
+        )
+        version = VERSION
+        payload = {"python/" + name: data for name, data in files.items()}
+        provenance = {"format": "private-core-wheel-v1"}
+    else:
+        sources = _read_sources(_local(core_repo), output.parent, files)
+        version = VERSION + "+maya." + COMMIT[:12]
+        payload = _runtime(files, sources, version)
+        provenance = {
+            "format": "private-maya-core-v1",
+            "source": {
+                "commit": COMMIT,
+                "commit_sha256": COMMIT_SHA256,
+                "pyproject_sha256": PROJECT_SHA256,
+                "files": _inventory({"python/" + k: v for k, v in sources.items()}),
+                "replaced": {"python/" + PACKAGE + EXPORT: BASE_EXPORT},
+            },
+        }
     manifest = {
-        "format": "private-maya-core-v1",
+        **provenance,
         "distribution": "dcc-mcp-core",
         "local_version": version,
         "target": {"platform": "win_amd64", "cpython": target_python, "tag": tag},
@@ -478,13 +512,6 @@ def stage(wheel, core_repo, target_python, output):
             "version": VERSION,
             "release_commit": RELEASE,
             **WHEELS[tag]._asdict(),
-        },
-        "source": {
-            "commit": COMMIT,
-            "commit_sha256": COMMIT_SHA256,
-            "pyproject_sha256": PROJECT_SHA256,
-            "files": _inventory({"python/" + k: v for k, v in sources.items()}),
-            "replaced": {"python/" + PACKAGE + EXPORT: BASE_EXPORT},
         },
         "external_requirement": SERVER,
         "files": _inventory(payload),
@@ -504,7 +531,11 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="action", required=True)
     build = commands.add_parser("stage", help="Create a new private Win64 runtime directory")
     build.add_argument("--wheel", required=True, type=Path)
-    build.add_argument("--core-repo", required=True, type=Path)
+    inputs = build.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--core-repo", type=Path, help="Add the pinned Maya Python overlay")
+    inputs.add_argument(
+        "--official", action="store_true", help="Stage the unmodified release without Git"
+    )
     build.add_argument("--target-python", required=True, choices=sorted(TARGETS))
     build.add_argument("--output", required=True, type=Path)
     check = commands.add_parser("verify", help="Check the complete tree against an external pin")
@@ -512,7 +543,9 @@ def main(argv=None):
     check.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.action == "stage":
+        if args.action == "stage" and args.official:
+            result = stage_official(args.wheel, args.target_python, args.output)
+        elif args.action == "stage":
             result = stage(args.wheel, args.core_repo, args.target_python, args.output)
         else:
             manifest = verify(args.root, args.manifest_sha256)

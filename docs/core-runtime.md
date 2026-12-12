@@ -1,4 +1,39 @@
-# Stage a private Core runtime for Maya on Windows x64
+# Stage a private Core runtime on Windows x64
+
+Choose the runtime for the **host's Python interpreter**. All modes verify the
+release wheel and build a new directory without changing the system Python,
+the current editor environment or an existing installation.
+
+## Unmodified release for compatible hosts
+
+Use `--official` with a supported Core 0.22.5 consumer. This preserves every
+wheel member, its original version, licenses and RECORD. The command needs no
+Git checkout. Supply the reviewed Windows wheel and a new destination.
+
+```powershell
+$wheel = ".\wheelhouse\dcc_mcp_core-0.22.5-cp38-abi3-win_amd64.whl"
+$root = ".\runtime-houdini-py311"
+$result = python -I -S -B .\tools\stage_core_runtime.py stage --official --wheel $wheel --target-python 3.11 --output $root
+if ($LASTEXITCODE) { throw "Core staging failed" }
+$receipt = $result | ConvertFrom-Json
+python -I -S -B .\tools\stage_core_runtime.py verify --root $root --manifest-sha256 $receipt.manifest_sha256
+if ($LASTEXITCODE) { throw "Core verification failed" }
+```
+
+For a CPython 3.7 host such as 3ds Max 2022 use
+`dcc_mcp_core-0.22.5-cp37-cp37m-win_amd64.whl`, `--target-python 3.7` and a
+separate root. Save the receipt outside that root. Prepend the verified
+`python` subdirectory to the host's process-local module path along with its
+compatible DCC adapter, the host kit and the matching AuroraView runtime.
+Keep bytecode caches outside the verified tree. Check the adapter's version
+constraints before staging. The native server is a separate dependency.
+
+On Windows, run the installer as the editor user. An older elevated build
+may have produced a directory readable only by administrators. In that
+case, stage into a new directory with this tool and update the process-local
+path. No permission changes to the old directory are required.
+
+## Maya with the reviewed Python overlay
 
 Use `tools/stage_core_runtime.py` when a Maya deployment needs both
 `dcc_mcp_core.deployment.confirm_sidecar_registration` and
