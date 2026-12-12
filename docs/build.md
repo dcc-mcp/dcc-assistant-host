@@ -2,6 +2,10 @@
 
 The builder consumes trusted **pure-Python wheels**, an independently pinned web archive, and optionally the private Windows service build. It checks wheel RECORD hashes and rejects native payloads in Python packages. It never installs a wheel or fetches code. Build wheels with a modern Python build environment, even when their target is an older embedded interpreter.
 
+For the isolated [DCC Buddy motion candidate](motion-candidate.md), use the
+separate offline builder. Its lock pins the merged Web source and a specific
+local build. The original SDK release lock stays independent.
+
 ## Build from the source lock
 
 For Windows x64 use a fresh build environment outside any DCC. Use CPython 3.12, Git, Node 24.11.1 and npm. Start in a trusted checkout of this SDK. The integration lock identifies the exact commits used for the five assistant packages and their AuroraView adapters. A candidate commit may be ahead of its public release. The builder exports committed files to a private scratch directory. It never installs packages into an artist's interpreter.
