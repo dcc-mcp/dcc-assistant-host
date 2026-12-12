@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import stage_web  # noqa: E402
 
-from dcc_assistant_host import __version__, bundle  # noqa: E402
+from dcc_assistant_host import __version__, bundle, motion_archive  # noqa: E402
 
 SDK = "dcc-assistant-host"
 SERVICE = "dcc-buddy-service.exe"
@@ -44,6 +44,8 @@ WEB = "python/dcc_assistant_host/_web/"
 NATIVE = "python/dcc_assistant_host/_native/"
 MAX_INPUT = 256 * 1024 * 1024
 MAX_WHEEL = 32 * 1024 * 1024
+CANDIDATE_SCHEMA = "local-motion-candidate"
+CANDIDATE_LOCK_SHA256 = "3261e3b527387c92703b74a5e1cac087141ce445bfdb18e2d5cfe9ff614eca3d"
 _ALLOWED = {".py", ".mcr", ".pypanel", ".toml", ".typed", ".json", ".pyi"}
 
 
@@ -147,6 +149,31 @@ def _wheel(data):
     return dist, metadata["Version"], copied
 
 
+def candidate_lock():
+    """A source-built Web bundle has its own immutable review, distinct from a release."""
+    data = read(ROOT / "motion-candidate.lock.json")
+    if digest(data) != CANDIDATE_LOCK_SHA256:
+        raise ValueError("Candidate source lock mismatch")
+    return json.loads(data)
+
+
+def _channel(lock):
+    if lock.get("schema") != CANDIDATE_SCHEMA:
+        if bundle.PIN == motion_archive.MOTION:
+            raise ValueError("Motion preview requires an explicit candidate lock")
+        return "integration-preview"
+    pin = candidate_lock()
+    if (
+        bundle.PIN != motion_archive.MOTION
+        or bundle._ASSETS != pin["assets"]
+        or lock.get("web") != pin["web"]
+        or lock.get("artwork") != pin["artwork"]
+        or lock.get("candidate_lock_sha256") != CANDIDATE_LOCK_SHA256
+    ):
+        raise ValueError("Inconsistent candidate inputs")
+    return CANDIDATE_SCHEMA
+
+
 def web_release(archive, web_sha256=None):
     """The source lock remains authoritative for the default release."""
     pin = bundle.PIN
@@ -160,6 +187,8 @@ def web_release(archive, web_sha256=None):
         if web_sha256 is not None and web_sha256 != pin.sha256:
             raise ValueError("Cannot override the default web SHA-256")
         return pin
+    if pin == motion_archive.MOTION:
+        raise ValueError("Motion preview requires its exact reviewed web archive")
     if archive.name != "dcc-assistant-web-0.1.1.zip":
         raise ValueError("Unsupported web archive name or version")
     if web_sha256 is None or web_sha256 == pin.sha256:
@@ -237,7 +266,14 @@ def _package(wheels, archive, service, service_sha256, service_licenses, web_sha
     for adapter in set(distributions).intersection(ADAPTERS):
         if adapter[len("auroraview-") :] not in hosts:
             raise ValueError("Adapter does not match a selected host")
-    for name in ("bundle.py", "installer.py", "desktop.py", "surface.py", "web_bridge.py"):
+    for name in (
+        "bundle.py",
+        "motion_archive.py",
+        "installer.py",
+        "desktop.py",
+        "surface.py",
+        "web_bridge.py",
+    ):
         if files["python/dcc_assistant_host/" + name] != read(
             ROOT / "src/dcc_assistant_host" / name
         ):
@@ -277,8 +313,9 @@ def _package(wheels, archive, service, service_sha256, service_licenses, web_sha
             "runpy.run_path(str(Path(__file__).with_name('entry.py')), "
             f"init_globals={{'DCC_BUDDY_HOST': '{host}'}})\n"
         ).encode("ascii")
+    lock = json.loads(files["integration-lock.json"])
     metadata = {
-        "channel": "integration-preview",
+        "channel": _channel(lock),
         "version": __version__,
         "hosts": hosts,
         "distributions": distributions,

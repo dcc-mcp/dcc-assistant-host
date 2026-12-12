@@ -2,6 +2,10 @@
 
 Use `tools/build_workspace.py` for a reproducible build. It builds the SDK wheel from the current checkout and exports the selected host packages and AuroraView adapters at the Git commits in [integration-lock.json](../integration-lock.json). Start from a trusted, clean SDK checkout. Use a new output path for each build.
 
+For the isolated [DCC Buddy motion candidate](motion-candidate.md), use the
+separate offline builder. Its lock pins the merged Web source and a specific
+local build. The original SDK release lock stays independent.
+
 ## Build from the source lock
 
 On Windows x64, prepare CPython 3.12, Git, Node 24.11.1 and npm outside the DCC. Run the following once from the SDK repository in PowerShell.

@@ -272,11 +272,11 @@ def assemble(
     locks = json.loads(LOCK.read_text(encoding="utf-8"))
     if output.exists() or output.is_symlink():
         raise FileExistsError("Choose a new kit path")
-    if archive is None and not fetch:
-        raise ValueError("Offline builds require --archive. Use --fetch to rebuild the web ZIP.")
     if archive is None and web_sha256 is not None:
         raise ValueError("--web-sha256 requires an explicit --archive")
     web, release, records = _locked_inputs(locks, archive, web_version, web_sha256)
+    if archive is None and not fetch:
+        raise ValueError("Offline builds require --archive. Use --fetch to rebuild the web ZIP.")
     packages = list(selections(host, external_adapters))
     with tempfile.TemporaryDirectory(prefix="buddy-build-") as staging:
         scratch = Path(staging)
