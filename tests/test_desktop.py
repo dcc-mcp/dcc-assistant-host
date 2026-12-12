@@ -126,6 +126,7 @@ class TestDesktop(unittest.TestCase):
         }
         page = {
             "after": 1,
+            "sessionId": "one",
             "events": [
                 {"type": "prompt.delta", "data": {"runKey": "other", "delta": "wrong"}},
                 {"type": "prompt.delta", "data": {"runKey": "run", "delta": "right"}},
@@ -157,3 +158,278 @@ class TestDesktop(unittest.TestCase):
         self.assertEqual(post.call_args[0], ("revoke", {}))
         with self.assertRaises(RuntimeError):
             host.call({"type": "send", "sessionId": "one", "text": "Read again"})
+
+    def test_progress_uses_idle_cursor_and_only_returns_changed_bound_text(self):
+        identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
+        host = DesktopSession(identity, "maya")
+        idle = {
+            "agent": {"id": "dcc-assistant"},
+            "sessions": [{"id": "one", "agent_id": "dcc-assistant"}],
+            "sessionId": "one",
+            "messages": [],
+            "runs": [],
+            "after": 7,
+        }
+        running = {**idle, "runs": [{"runKey": "run-a", "status": "running"}]}
+        first = {
+            "sessionId": "one",
+            "after": 8,
+            "events": [
+                {"seq": 8, "type": "prompt.delta", "data": {"runKey": "run-a", "delta": "你好"}},
+            ],
+        }
+        second = {"sessionId": "one", "after": 9, "events": []}
+        snapshot_events = {"sessionId": "one", "after": 7, "events": []}
+        with patch("dcc_assistant_host.desktop.desktop_endpoint", return_value=1234):
+            with patch.object(
+                host,
+                "_post",
+                side_effect=[
+                    {"grant": "a" * 64},
+                    {**idle, "sessionId": None},
+                    {"sessionId": "one"},
+                    idle,
+                    running,
+                    snapshot_events,
+                    first,
+                    second,
+                ],
+            ) as post:
+                self.assertTrue(host.call({"type": "read"})["connected"])
+                host.call({"type": "createSession", "agentId": "dcc-assistant"})
+                host.call({"type": "read"})
+                view = host.call({"type": "read"})
+                progress = host.call(
+                    {
+                        "type": "progress",
+                        "sessionId": "one",
+                        "runKey": "run-a",
+                    }
+                )
+                unchanged = host.call(
+                    {
+                        "type": "progress",
+                        "sessionId": "one",
+                        "runKey": "run-a",
+                    }
+                )
+        self.assertTrue(view["canCancel"])
+        self.assertEqual(
+            progress,
+            {
+                "instanceId": identity,
+                "sessionId": "one",
+                "runKey": "run-a",
+                "text": "你好",
+            },
+        )
+        self.assertEqual(
+            unchanged,
+            {
+                "instanceId": identity,
+                "sessionId": "one",
+                "runKey": "run-a",
+            },
+        )
+        event_posts = [call for call in post.call_args_list if call[0] and call[0][0] == "events"]
+        self.assertNotIn("text", unchanged)
+        self.assertEqual([call[0][1]["after"] for call in event_posts][-2:], [7, 8])
+
+    def test_progress_refuses_mismatched_scope_and_unexpected_order(self):
+        identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
+        host = DesktopSession(identity, "maya")
+        idle = {
+            "agent": {"id": "dcc-assistant"},
+            "sessions": [{"id": "one", "agent_id": "dcc-assistant"}],
+            "sessionId": "one",
+            "messages": [],
+            "runs": [],
+            "after": 4,
+        }
+        running = {**idle, "runs": [{"runKey": "run-a", "status": "running"}]}
+        wrong_page = {
+            "sessionId": "one",
+            "after": 6,
+            "events": [
+                {"seq": 5, "type": "dcc.mcp.tool", "data": {"runKey": "run-a", "tool": "private"}},
+                {"seq": 6, "type": "prompt.delta", "data": {"runKey": "run-b", "delta": "secret"}},
+            ],
+        }
+        snapshot_events = {"sessionId": "one", "after": 4, "events": []}
+        with patch("dcc_assistant_host.desktop.desktop_endpoint", return_value=1234):
+            with patch.object(
+                host,
+                "_post",
+                side_effect=[
+                    {"grant": "a" * 64},
+                    {**idle, "sessionId": None},
+                    {"sessionId": "one"},
+                    idle,
+                    running,
+                    snapshot_events,
+                    wrong_page,
+                ],
+            ):
+                host.call({"type": "read"})
+                host.call({"type": "createSession", "agentId": "dcc-assistant"})
+                host.call({"type": "read"})
+                host.call({"type": "read"})
+                self.assertIsNone(
+                    host.call(
+                        {
+                            "type": "progress",
+                            "sessionId": "other",
+                            "runKey": "run-a",
+                        }
+                    )
+                )
+                self.assertIsNone(
+                    host.call(
+                        {
+                            "type": "progress",
+                            "sessionId": "one",
+                            "runKey": "run-b",
+                        }
+                    )
+                )
+                result = host.call(
+                    {
+                        "type": "progress",
+                        "sessionId": "one",
+                        "runKey": "run-a",
+                    }
+                )
+        self.assertEqual(
+            result,
+            {
+                "instanceId": identity,
+                "sessionId": "one",
+                "runKey": "run-a",
+                "refresh": True,
+            },
+        )
+        self.assertNotIn("text", result)
+        self.assertNotIn("secret", repr(result))
+        self.assertIsNone(host._active_run)
+
+    def test_progress_does_not_replay_old_events_on_a_new_run(self):
+        identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
+        host = DesktopSession(identity, "maya")
+        idle = {
+            "agent": {"id": "dcc-assistant"},
+            "sessions": [{"id": "one", "agent_id": "dcc-assistant"}],
+            "sessionId": "one",
+            "messages": [],
+            "runs": [],
+            "after": 11,
+        }
+        running = {**idle, "runs": [{"runKey": "run-b", "status": "queued"}]}
+        page = {
+            "sessionId": "one",
+            "after": 12,
+            "events": [
+                {"seq": 10, "type": "prompt.delta", "data": {"runKey": "run-a", "delta": "old"}},
+                {"seq": 12, "type": "prompt.delta", "data": {"runKey": "run-b", "delta": "new"}},
+            ],
+        }
+        snapshot_events = {"sessionId": "one", "after": 11, "events": []}
+        with patch("dcc_assistant_host.desktop.desktop_endpoint", return_value=1234):
+            with patch.object(
+                host,
+                "_post",
+                side_effect=[
+                    {"grant": "a" * 64},
+                    {**idle, "sessionId": None},
+                    {"sessionId": "one"},
+                    idle,
+                    running,
+                    snapshot_events,
+                    page,
+                ],
+            ) as post:
+                host.call({"type": "read"})
+                host.call({"type": "createSession", "agentId": "dcc-assistant"})
+                host.call({"type": "read"})
+                host.call({"type": "read"})
+                result = host.call(
+                    {
+                        "type": "progress",
+                        "sessionId": "one",
+                        "runKey": "run-b",
+                    }
+                )
+        self.assertEqual(result["text"], "new")
+        self.assertNotIn("old", repr(result))
+        event_posts = [call for call in post.call_args_list if call[0] and call[0][0] == "events"]
+        self.assertEqual(event_posts[-1][0][1]["after"], 11)
+
+    def test_progress_invalidates_after_cancel_endpoint_loss_and_close(self):
+        identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
+        host = DesktopSession(identity, "maya")
+        idle = {
+            "agent": {"id": "dcc-assistant"},
+            "sessions": [{"id": "one", "agent_id": "dcc-assistant"}],
+            "sessionId": "one",
+            "messages": [],
+            "runs": [],
+            "after": 0,
+        }
+        running = {**idle, "runs": [{"runKey": "run-a", "status": "running"}]}
+        snapshot_events = {"after": 0, "events": []}
+        with patch("dcc_assistant_host.desktop.desktop_endpoint", return_value=1234):
+            with patch.object(
+                host,
+                "_post",
+                side_effect=[
+                    {"grant": "a" * 64},
+                    {**idle, "sessionId": None},
+                    {"sessionId": "one"},
+                    idle,
+                    running,
+                    snapshot_events,
+                    {},
+                    {},
+                ],
+            ):
+                host.call({"type": "read"})
+                host.call({"type": "createSession", "agentId": "dcc-assistant"})
+                host.call({"type": "read"})
+                host.call({"type": "cancel", "sessionId": "one", "runKey": "run-a"})
+                self.assertIsNone(
+                    host.call(
+                        {
+                            "type": "progress",
+                            "sessionId": "one",
+                            "runKey": "run-a",
+                        }
+                    )
+                )
+        self.assertIsNone(
+            host.call(
+                {
+                    "type": "progress",
+                    "sessionId": "one",
+                    "runKey": "run-a",
+                }
+            )
+        )
+        with patch.object(host, "_post") as post:
+            host._port = 1234
+            host._grant = "a" * 64
+            host._session_id = "one"
+            host._session_current = True
+            host._active_run = {"sessionId": "one", "runKey": "run-a", "status": "running"}
+            host._event_cursor = 0
+            with patch.object(desktop, "desktop_endpoint", side_effect=FileNotFoundError):
+                self.assertIsNone(
+                    host.call(
+                        {
+                            "type": "progress",
+                            "sessionId": "one",
+                            "runKey": "run-a",
+                        }
+                    )
+                )
+            self.assertIsNone(host._grant)
+            self.assertIsNone(host._active_run)
+            post.assert_not_called()

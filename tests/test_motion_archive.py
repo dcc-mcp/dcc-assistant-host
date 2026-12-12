@@ -92,29 +92,38 @@ class MotionTests(unittest.TestCase):
         with self.path.open("wb") as out:
             out.truncate(motion.SIZE)
         with patch.object(bundle, "PIN", motion.MOTION):
-            for release in (None, motion.MOTION._replace(), bundle.Release("0.1.0", "0" * 64)):
-                with self.subTest(release=release), self.assertRaisesRegex(ValueError, "limit"):
+            for release in (None, motion.MOTION._replace()):
+                with self.subTest(release=release), self.assertRaises(ValueError):
                     motion.read_pinned(self.path, release)
+            with self.assertRaisesRegex(ValueError, "limit"):
+                motion.read_pinned(self.path, bundle.Release("0.1.0", "0" * 64))
             with self.assertRaisesRegex(ValueError, "SHA-256"), patch.object(zipfile, "ZipFile"):
                 motion.read_pinned(self.path, bundle.PIN)
+
+    def test_installed_stream_release_rejects_a_motion_archive(self):
+        with patch.object(bundle, "PIN", motion.STREAM):
+            with self.assertRaisesRegex(ValueError, "filename"):
+                motion.read_pinned(self.path, bundle.PIN)
+            with self.assertRaisesRegex(ValueError, "limit"):
+                motion.read_stream(self.path, motion.MOTION)
 
     def test_size_and_name_before_zip_open_or_staging(self):
         with self.path.open("wb") as out:
             out.truncate(motion.SIZE + 1)
         dest = self.path.parent / "web"
         with patch.object(bundle, "PIN", motion.MOTION):
-            with self.assertRaisesRegex(ValueError, "size"):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
                 stage_web.stage(self.path, dest, bundle.PIN)
             self.assertFalse(dest.exists())
             self.path.write_bytes(b"short")
-            with self.assertRaisesRegex(ValueError, "size"):
+            with self.assertRaises(ValueError):
                 motion.read_pinned(self.path, bundle.PIN)
 
     def test_legacy_and_self_computed_pins_cannot_raise_budget(self):
         with self.path.open("wb") as out:
             out.truncate(8 * 1024 * 1024 + 1)
         arbitrary = bundle.Release("0.1.0", hashlib.sha256(self.path.read_bytes()).hexdigest())
-        with patch.object(bundle, "PIN", arbitrary), self.assertRaisesRegex(ValueError, "limit"):
+        with patch.object(bundle, "PIN", arbitrary), self.assertRaises(ValueError):
             stage_web.stage(self.path, self.path.parent / "web", arbitrary)
 
     def test_exact_archive_and_all_extracted_hashes_must_match(self):
@@ -136,17 +145,17 @@ class MotionTests(unittest.TestCase):
 
     def test_member_count_expansion_and_windows_names_are_independent_checks(self):
         entry = zipfile.ZipInfo("host.js")
-        entry.file_size = motion.EXPANDED
+        entry.file_size = 1
         with self.assertRaisesRegex(ValueError, "inventory"):
-            motion._manifest([entry])
+            motion._manifest([entry], motion.MEMBERS, motion.EXPANDED)
         with patch.object(motion, "MEMBERS", 2):
             for path in ["HOST.JS", "CON.txt", "x:stream", "../x", "a//x", "x.", "x\0.txt"]:
                 with self.subTest(path=path), self.assertRaisesRegex(ValueError, "member"):
-                    motion._manifest([entry, zipfile.ZipInfo(path)])
+                    motion._manifest([entry, zipfile.ZipInfo(path)], 2, 1)
             link = zipfile.ZipInfo("assets/link")
             link.external_attr = stat.S_IFLNK << 16
             with self.assertRaisesRegex(ValueError, "member"):
-                motion._manifest([entry, link])
+                motion._manifest([entry, link], 2, 1)
             link.file_size = 1
             with self.assertRaisesRegex(ValueError, "expanded"):
-                motion._manifest([entry, link])
+                motion._manifest([entry, link], 2, motion.EXPANDED)

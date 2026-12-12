@@ -61,3 +61,32 @@ class TestDocumentGate(unittest.TestCase):
         script = bridge.bootstrap_script()
         self.assertIn("reply.status === 'unconfirmed'", script)
         self.assertNotIn("internal detail must not leak", script)
+
+    def test_bootstrap_offers_a_bound_progress_only_operation(self):
+        identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
+        context = Mock(return_value=SimpleNamespace(dcc="maya", instance_id=identity))
+        view = Mock(current_url="", is_loading=False)
+        transport = Mock()
+        bridge = WebBridge(view, "", identity, transport, context, "maya")
+        self.addCleanup(bridge.close)
+        bridge.install()
+        self.assertTrue(bridge.ready(bridge._nonce))
+
+        script = bridge.bootstrap_script()
+        self.assertIn("readProgress: progress", script)
+        self.assertIn("{type: 'progress', sessionId, runKey}", script)
+        self.assertIn("performance.now()", script)
+        self.assertIn("const deadline = clock() + 65000", script)
+        self.assertIn("const backoff = [8, 16, 32, 64, 96, 250]", script)
+        self.assertIn("clock() < deadline", script)
+        self.assertNotIn("await sleep(100);", script)
+        self.assertIn('value.instanceId !== "' + identity + '"', script)
+        self.assertIn("window.location.href !== entry", script)
+        self.assertTrue(
+            bridge.submit({"type": "progress", "sessionId": "s", "runKey": "r"}, bridge._nonce)
+        )
+        self.assertIsNone(
+            bridge.submit(
+                {"type": "progress", "sessionId": "s", "runKey": "r", "extra": 1}, bridge._nonce
+            )
+        )

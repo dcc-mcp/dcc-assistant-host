@@ -5,18 +5,23 @@ import logging
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 from uuid import uuid4
 
 from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _FIELDS = {
     "read": (),
+    "progress": ("sessionId", "runKey"),
     "openSession": ("sessionId",),
     "createSession": ("agentId",),
     "send": ("sessionId", "text"),
     "cancel": ("sessionId", "runKey"),
 }
 _LOG = logging.getLogger(__name__)
+_MAX_OUTSTANDING = 4
+_COLLECT_TIMEOUT = 65.0
+_SUPERSEDED_READ_AGE = 3.0
 
 _BOOTSTRAP = """
 (async () => {
@@ -36,16 +41,34 @@ _BOOTSTRAP = """
     if (window.location.href !== entry) throw new Error('Assistant document changed');
     const ticket = await api.call('assistant.submit', {intent, nonce});
     if (!ticket) throw new Error('Assistant session is unavailable');
-    for (let attempt = 0; attempt < 650; attempt++) {
+    const clock = () => typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now() : Date.now();
+    const deadline = clock() + 65000;
+    const backoff = [8, 16, 32, 64, 96, 250];
+    for (let attempt = 0; clock() < deadline; attempt++) {
       if (window.location.href !== entry) throw new Error('Assistant document changed');
       const reply = await api.call('assistant.collect', {ticket, nonce});
       if (reply.status === 'ok') return reply.value;
       if (reply.status === 'unconfirmed')
         throw new Error('Handoff posted but not confirmed; check the receipt');
       if (reply.status !== 'pending') throw new Error('Assistant request failed');
-      await sleep(100);
+      const delay = Math.min(backoff[Math.min(attempt, backoff.length - 1)],
+                             Math.max(0, deadline - clock()));
+      await sleep(delay);
     }
     throw new Error('Assistant request timed out');
+  };
+  const progress = async (sessionId, runKey) => {
+    if (typeof sessionId !== 'string' || typeof runKey !== 'string') return null;
+    try {
+      const value = await invoke({type: 'progress', sessionId, runKey});
+      if (!value || window.location.href !== entry) return null;
+      if (value.instanceId !== INSTANCE || value.sessionId !== sessionId
+          || value.runKey !== runKey) return null;
+      return value;
+    } catch (error) {
+      return null;
+    }
   };
   try {
     const bundle = import(new URL('./host.js', ASSET_BASE).href);
@@ -63,6 +86,7 @@ _BOOTSTRAP = """
     }
     const unmount = mountHostAssistant(root, INSTANCE, {
       read: () => invoke({type: 'read'}),
+      readProgress: progress,
       dispatch: intent => invoke(intent),
     }, {surface: HOST_SURFACE});
     window.addEventListener('pagehide', unmount, {once: true});
@@ -92,6 +116,7 @@ class WebBridge:
         self._read_context = read_context
         self._host_surface = host_surface
         self._requests = {}
+        self._leases = {}
         self._lock = threading.Lock()
         self._closed = False
         self._ready = False
@@ -131,6 +156,7 @@ class WebBridge:
             for request in self._requests.values():
                 request.cancel()
             self._requests.clear()
+            self._leases.clear()
 
     def _same_registration(self):
         context = self._read_context()
@@ -170,6 +196,24 @@ class WebBridge:
             and self._matches_nonce(nonce)
         )
 
+    def _recover_capacity(self, operation):
+        """A paused WebView can lose collect callbacks while workers finish.
+
+        Only release a completed ticket. A newer full read can supersede
+        an abandoned read, never a mutation. Mutations retain their full
+        collection window and are never sent a second time.
+        """
+        if len(self._requests) < _MAX_OUTSTANDING:
+            return
+        now = monotonic()
+        for ticket, (created, read_only) in list(self._leases.items()):
+            age = now - created
+            expired = age >= _COLLECT_TIMEOUT
+            superseded = read_only and operation == "read" and age >= _SUPERSEDED_READ_AGE
+            if (expired or superseded) and self._requests[ticket].done():
+                del self._requests[ticket]
+                del self._leases[ticket]
+
     def submit(self, intent, nonce):
         if not isinstance(intent, dict):
             return None
@@ -187,15 +231,22 @@ class WebBridge:
             return None
         if any(not isinstance(intent[key], str) or not intent[key] for key in fields):
             return None
-        if any(len(intent[key]) > (32768 if key == "text" else 256) for key in fields):
+        if any(
+            len(intent[key]) > (32768 if operation == "send" and key == "text" else 256)
+            for key in fields
+        ):
             return None
         with self._lock:
-            if len(self._requests) >= 4 or not self._authorized_view(nonce):
+            if not self._authorized_view(nonce):
                 return None
             if not self._same_registration():
                 return None
+            self._recover_capacity(operation)
+            if len(self._requests) >= _MAX_OUTSTANDING:
+                return None
             ticket = uuid4().hex
             self._requests[ticket] = self._worker.submit(self._transport.call, dict(intent))
+            self._leases[ticket] = (monotonic(), operation in ("read", "progress"))
             return ticket
 
     def collect(self, ticket, nonce):
@@ -210,6 +261,7 @@ class WebBridge:
             if not request.done():
                 return {"status": "pending"}
             del self._requests[ticket]
+            del self._leases[ticket]
         if self._same_registration():
             try:
                 return {"status": "ok", "value": request.result()}
@@ -231,5 +283,6 @@ class WebBridge:
             for request in self._requests.values():
                 request.cancel()
             self._requests.clear()
+            self._leases.clear()
             self._worker.submit(self._transport.close)
         self._worker.shutdown(wait=False)

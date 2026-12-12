@@ -23,9 +23,13 @@ _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_NOTE = 2048
 _MAX_TEXT = 4096
 _MAX_IMAGE = 1024 * 1024
+_MAX_REPLY = 32768
+_MAX_FIELD = 256
 _TURN_FIELDS = {"referenceSessionIds", "skillIds", "attachments"}
 _DIRECTIONS = {"handoffTargetId": "targets", "handoffId": "handoffs"}
 _ACTIONS = {"openSession": "open", "createSession": "create", "send": "send", "cancel": "cancel"}
+_ACTIVE_STATUSES = frozenset({"queued", "running", "retry_wait", "cancel_requested"})
+_TERMINAL_EVENTS = frozenset({"prompt.completed", "prompt.failed", "prompt.cancelled"})
 _SERVICE = Path(__file__).resolve().parent / "_native" / "dcc-buddy-service.exe"
 _service_lock = threading.Lock()
 _service_process = None
@@ -391,6 +395,91 @@ class DesktopSession:
         self._run_key = None
         self._event_cursor = -1
         self._partial_reply = ""
+        self._idle_cursors = {}
+        self._active_run = None
+        self._refresh_run = None
+        self._cursor_trusted = False
+        self._session_current = False
+
+    def _remember_idle_cursor(self, snapshot):
+        after = snapshot.get("after")
+        if not self._session_id or type(after) is not int or after < -1:
+            return
+        self._idle_cursors[self._session_id] = after
+        self._cursor_trusted = True
+        if len(self._idle_cursors) > 8:
+            self._idle_cursors.pop(next(iter(self._idle_cursors)))
+
+    def _begin_run(self, run_key):
+        if run_key == self._run_key:
+            return
+        self._run_key = run_key
+        self._event_cursor = self._idle_cursors.get(self._session_id, -1)
+        self._cursor_trusted = self._session_id in self._idle_cursors
+        self._partial_reply = ""
+
+    def _consume_events(self, run_key, session_id):
+        cursor = self._event_cursor
+        page = self._post("events", {"sessionId": session_id, "after": cursor})
+        after = page.get("after")
+        events = page.get("events")
+        if (
+            type(after) is not int
+            or after < -1
+            or after < cursor
+            or not isinstance(events, list)
+            or page.get("sessionId") != session_id
+        ):
+            return False, True
+        sequences = [event.get("seq") for event in events if isinstance(event, dict)]
+        if any(type(seq) is int for seq in sequences):
+            if any(type(seq) is not int for seq in sequences):
+                return False, True
+            previous = -1
+            for seq in sequences:
+                if seq <= previous or seq > after:
+                    return False, True
+                previous = seq
+        accepted = []
+        refresh = False
+        trusted_page = False
+        for event in events:
+            if not isinstance(event, dict):
+                refresh = True
+                continue
+            seq = event.get("seq")
+            kind = event.get("type")
+            data = event.get("data")
+            if not isinstance(data, dict):
+                refresh = True
+                continue
+            owner = data.get("runKey")
+            if kind == "prompt.delta":
+                if type(seq) is int and seq <= cursor:
+                    continue
+                if owner != run_key:
+                    if type(seq) is int:
+                        refresh = True
+                    continue
+                delta = data.get("delta")
+                if not isinstance(delta, str):
+                    refresh = True
+                    continue
+                if type(seq) is int:
+                    trusted_page = True
+                elif not self._cursor_trusted:
+                    continue
+                accepted.append(delta)
+            elif kind in _TERMINAL_EVENTS:
+                refresh = True
+        if refresh:
+            return False, True
+        for delta in accepted:
+            self._partial_reply = (self._partial_reply + delta)[-_MAX_REPLY:]
+        if trusted_page:
+            self._cursor_trusted = True
+        self._event_cursor = after
+        return bool(accepted), False
 
     def _snapshot(self):
         selection = {"sessionId": self._session_id}
@@ -400,7 +489,7 @@ class DesktopSession:
         runs = snapshot["runs"]
         latest = runs[-1] if runs else None
         status = latest["status"] if latest else None
-        active = status in {"queued", "running", "retry_wait", "cancel_requested"}
+        active = status in _ACTIVE_STATUSES
         view = {key: snapshot[key] for key in ("agent", "sessions", "sessionId", "messages")}
         agent = view["agent"]["id"]
         sessions = {
@@ -410,6 +499,7 @@ class DesktopSession:
         }
         selected = self._session_id
         current = selected == view["sessionId"] and selected in sessions
+        self._session_current = current
         view.update(
             connected=True,
             instanceId=self._instance["instanceId"],
@@ -426,26 +516,42 @@ class DesktopSession:
             )
             if view["canSend"]:
                 self._options = _TurnOptions(view["composer"], sessions - {selected})
-        if active:
-            view["pending"] = self._pending_turn(latest["runKey"], view["messages"])
-        elif status == "failed":
-            view["notice"] = {
-                "kind": "error",
-                "text": "本轮执行失败，请检查 Desktop 的模型运行环境。",
+        if active and current:
+            run_key = latest["runKey"]
+            self._active_run = {
+                "sessionId": selected,
+                "runKey": run_key,
+                "status": status,
             }
+            self._begin_run(run_key)
+            view["pending"] = self._pending_turn(latest["runKey"], view["messages"])
+        else:
+            previous = self._active_run
+            if status == "failed":
+                view["notice"] = {
+                    "kind": "error",
+                    "text": "本轮执行失败，请检查 Desktop 的模型运行环境。",
+                }
+            if previous and previous.get("sessionId") == selected:
+                self._refresh_run = previous
+            self._active_run = None
+            self._run_key = None
+            self._event_cursor = -1
+            self._partial_reply = ""
+            if current:
+                self._remember_idle_cursor(snapshot)
         return view
 
     def _pending_turn(self, run_key, messages):
-        if run_key != self._run_key:
-            self._run_key = run_key
-            self._event_cursor = -1
-            self._partial_reply = ""
-        page = self._post("events", {"sessionId": self._session_id, "after": self._event_cursor})
-        for event in page["events"]:
-            data = event["data"]
-            if event["type"] == "prompt.delta" and data.get("runKey") == run_key:
-                self._partial_reply = (self._partial_reply + data["delta"])[-32768:]
-        self._event_cursor = page["after"]
+        self._cursor_trusted = True
+        changed, refresh = self._consume_events(run_key, self._session_id)
+        if refresh:
+            self._active_run = None
+            self._refresh_run = {
+                "sessionId": self._session_id,
+                "runKey": run_key,
+                "status": "running",
+            }
         user = next((message for message in reversed(messages) if message["role"] == "user"), {})
         return {
             "key": run_key,
@@ -453,6 +559,69 @@ class DesktopSession:
             "input": user.get("content", ""),
             "userMessageId": user.get("id"),
         }
+
+    def _progress(self, intent):
+        if set(intent) != {"type", "sessionId", "runKey"}:
+            return None
+        session_id, run_key = intent["sessionId"], intent["runKey"]
+        if (
+            not _nonblank(session_id)
+            or not _nonblank(run_key)
+            or len(session_id) > _MAX_FIELD
+            or len(run_key) > _MAX_FIELD
+            or session_id != self._session_id
+            or not self._session_current
+            or self._port is None
+            or self._grant is None
+        ):
+            return None
+        try:
+            port = desktop_endpoint()
+        except (FileNotFoundError, ValueError):
+            self._reset_connection(None)
+            return None
+        if port != self._port:
+            self._reset_connection(port)
+            return None
+        refresh_run = self._refresh_run
+        if (
+            refresh_run
+            and refresh_run.get("sessionId") == session_id
+            and refresh_run.get("runKey") == run_key
+        ):
+            self._refresh_run = None
+            return {
+                "instanceId": self._instance["instanceId"],
+                "sessionId": session_id,
+                "runKey": run_key,
+                "refresh": True,
+            }
+        active = self._active_run
+        if (
+            not active
+            or active.get("sessionId") != session_id
+            or active.get("runKey") != run_key
+            or active.get("status") not in _ACTIVE_STATUSES
+        ):
+            return None
+        changed, refresh = self._consume_events(run_key, session_id)
+        if refresh:
+            self._active_run = None
+            self._refresh_run = None
+            return {
+                "instanceId": self._instance["instanceId"],
+                "sessionId": session_id,
+                "runKey": run_key,
+                "refresh": True,
+            }
+        result = {
+            "instanceId": self._instance["instanceId"],
+            "sessionId": session_id,
+            "runKey": run_key,
+        }
+        if changed:
+            result["text"] = self._partial_reply
+        return result
 
     def _send(self, intent):
         text = intent.get("text")
@@ -492,6 +661,8 @@ class DesktopSession:
 
     def _dispatch(self, intent):
         action = intent["type"]
+        if action == "progress":
+            return self._progress(intent)
         if action == "read":
             self._options = None
         if action == "read" or self._grant is not None:
@@ -519,14 +690,28 @@ class DesktopSession:
         ):
             raise RuntimeError("The selected Assistant conversation changed")
         if action == "send":
-            return self._send(intent)
+            result = self._send(intent)
+            self._active_run = None
+            self._refresh_run = None
+            return result
         payload = {key: value for key, value in intent.items() if key != "type"}
         response = self._post(_ACTIONS[action], payload)
         self._options = None
+        if action == "cancel":
+            self._active_run = None
+            self._refresh_run = None
         if action == "createSession":
             self._session_id = response["sessionId"]
+            self._session_current = False
         elif action == "openSession":
             self._session_id = payload["sessionId"]
+            self._session_current = False
+        if action in ("createSession", "openSession"):
+            self._active_run = None
+            self._refresh_run = None
+            self._run_key = None
+            self._event_cursor = -1
+            self._partial_reply = ""
 
     def close(self):
         if self._grant is None:
@@ -540,3 +725,6 @@ class DesktopSession:
             self._handoff_version = None
             self._options = None
             self._session_id = None
+            self._active_run = None
+            self._refresh_run = None
+            self._session_current = False

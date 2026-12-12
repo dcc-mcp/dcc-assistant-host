@@ -189,6 +189,10 @@ def web_release(archive, web_sha256=None):
         return pin
     if pin == motion_archive.MOTION:
         raise ValueError("Motion preview requires its exact reviewed web archive")
+    if archive.name == motion_archive.STREAM.filename:
+        if web_sha256 != motion_archive.STREAM.sha256:
+            raise ValueError("Web 0.1.3 requires its exact reviewed --web-sha256")
+        return motion_archive.STREAM
     if archive.name != "dcc-assistant-web-0.1.1.zip":
         raise ValueError("Unsupported web archive name or version")
     if web_sha256 is None or web_sha256 == pin.sha256:
@@ -380,7 +384,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path, required=True, action="append", dest="wheels")
     parser.add_argument("--archive", type=Path, required=True)
-    parser.add_argument("--web-sha256", help="Trusted digest required for the 0.1.1 web ZIP")
+    parser.add_argument(
+        "--web-sha256", help="Trusted digest required for the 0.1.1 or exact 0.1.3 web ZIP"
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--service", type=Path)
     parser.add_argument("--service-sha256")

@@ -18,14 +18,18 @@ MOTION = bundle.Release("0.1.0", "f0c41b9ff852c1a4022a5132737508cca008ea82b23099
 SIZE = 19_032_927
 MEMBERS = 110
 EXPANDED = 20_021_362
+STREAM = bundle.Release("0.1.3", "0be873bd9c1d5becd4339439bac81d52848948811716697ebc82cb3dd665c58f")
+STREAM_SIZE = 19_050_347
+STREAM_MEMBERS = 110
+STREAM_EXPANDED = 20_075_293
 _DEVICE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
 
 
-def _manifest(entries):
+def _manifest(entries, members, expanded):
     """Apply the stricter of the two Unreal reader policies before decompression."""
     if not (
-        len(entries) == MEMBERS <= 512
-        and sum(e.file_size for e in entries) == EXPANDED <= 32 * 1024 * 1024
+        len(entries) == members <= 512
+        and sum(e.file_size for e in entries) == expanded <= 32 * 1024 * 1024
     ):
         raise ValueError("Unexpected motion ZIP inventory or expanded size")
     seen = set()
@@ -49,37 +53,59 @@ def _manifest(entries):
         seen.add(name.lower())
 
 
-def _candidate_files(archive):
-    """Read the fixed build input. Never trust a digest or limit supplied by a caller."""
+def _verified_files(archive, release, size, members, expanded):
     path = Path(archive)
+    if path.name != release.filename:
+        raise ValueError("Unexpected archive filename")
     info = path.lstat()
     if (
-        path.name != MOTION.filename
-        or not stat.S_ISREG(info.st_mode)
+        not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
-        or info.st_size != SIZE
+        or info.st_size != size
         or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     ):
-        raise ValueError("Unexpected motion archive filename, type or size")
+        raise ValueError("Unexpected archive filename, type or size")
     with path.open("rb") as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError("Motion archive changed while opening")
-        data = stream.read(SIZE + 1)
-    if len(data) != SIZE or hashlib.sha256(data).hexdigest() != MOTION.sha256:
-        raise ValueError("Motion archive size or SHA-256 mismatch")
+            raise ValueError("Archive changed while opening")
+        data = stream.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != release.sha256:
+        raise ValueError("Archive size or SHA-256 mismatch")
 
     # Parse the very same bytes that were authenticated, never a reopened path.
     with zipfile.ZipFile(io.BytesIO(data)) as package:
         entries = package.infolist()
-        _manifest(entries)
+        _manifest(entries, members, expanded)
         return {entry.filename: package.read(entry) for entry in entries}
 
 
+def _candidate_files(archive):
+    """Check the pinned input before assembling the original motion preview."""
+    return _verified_files(archive, MOTION, SIZE, MEMBERS, EXPANDED)
+
+
+def _build_stream_files(archive):
+    """Check the pinned streaming input before generating its asset inventory."""
+    return _verified_files(archive, STREAM, STREAM_SIZE, STREAM_MEMBERS, STREAM_EXPANDED)
+
+
 def read_pinned(archive, release):
-    """Only the active SDK release may opt into the exact-size exception."""
-    if release is not bundle.PIN or type(release) is not bundle.Release or release != MOTION:
+    """Only exact installed releases may use the larger resource budget."""
+    if release is not bundle.PIN or type(release) is not bundle.Release:
         raise ValueError("Archive too large for this SDK release (size limit)")
-    files = _candidate_files(archive)
+    if release == MOTION:
+        files = _candidate_files(archive)
+    elif release == STREAM:
+        files = _build_stream_files(archive)
+    else:
+        raise ValueError("Archive too large for this SDK release (size limit)")
     if {name: hashlib.sha256(data).hexdigest() for name, data in files.items()} != bundle._ASSETS:
-        raise ValueError("Motion archive does not match the SDK per-file pins")
+        raise ValueError("Web archive does not match the SDK per-file pins")
     return files
+
+
+def read_stream(archive, release):
+    """Reject other installation channels at streaming-only entry points."""
+    if release != STREAM:
+        raise ValueError("Unsupported streaming web release (size limit)")
+    return read_pinned(archive, release)
