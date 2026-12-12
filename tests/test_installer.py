@@ -44,6 +44,7 @@ class TestInstaller(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows directory permissions")
     def test_private_directories_grant_the_installer_user_even_when_owner_is_a_group(self):
         import ctypes
+        import re
         from ctypes import wintypes as win
 
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -61,6 +62,33 @@ class TestInstaller(unittest.TestCase):
             ctypes.POINTER(win.LPWSTR),
             win.LPVOID,
         ]
+        sid_to_string = security.ConvertStringSidToSidW
+        sid_to_string.argtypes = [win.LPCWSTR, ctypes.POINTER(win.LPVOID)]
+        sid_to_text = security.ConvertSidToStringSidW
+        sid_to_text.argtypes = [win.LPVOID, ctypes.POINTER(win.LPWSTR)]
+
+        def numeric_sid(token):
+            sid = win.LPVOID()
+            self.assertTrue(sid_to_string(token, ctypes.byref(sid)))
+            try:
+                text = win.LPWSTR()
+                self.assertTrue(sid_to_text(sid, ctypes.byref(text)))
+                try:
+                    return text.value
+                finally:
+                    kernel.LocalFree(text)
+            finally:
+                kernel.LocalFree(sid)
+
+        def canonical(acl):
+            # Windows renders well-known SIDs as SDDL aliases (e.g. LA for the
+            # local Administrator). Normalize every ACE trustee to its numeric
+            # SID so the assertion holds on both elevated and ordinary shells.
+            return re.sub(
+                r";([A-Za-z]{2,})\)",
+                lambda match: ";" + numeric_sid(match.group(1)) + ")",
+                acl,
+            )
 
         def dacl(path):
             size = win.DWORD()
@@ -71,7 +99,7 @@ class TestInstaller(unittest.TestCase):
             out = win.LPWSTR()
             self.assertTrue(convert(buf, 1, 4, ctypes.byref(out), None))
             try:
-                return out.value
+                return canonical(out.value)
             finally:
                 kernel.LocalFree(out)
 
@@ -86,8 +114,8 @@ class TestInstaller(unittest.TestCase):
             self.assertTrue(acl.startswith("D:P"), acl)
             self.assertIn("(A;OICI;FA;;;{})".format(user), acl)
             self.assertEqual(acl.count("(A;"), 3)
-            self.assertIn("(A;OICI;FA;;;SY)", acl)
-            self.assertIn("(A;OICI;FA;;;BA)", acl)
+            self.assertIn("(A;OICI;FA;;;S-1-5-18)", acl)
+            self.assertIn("(A;OICI;FA;;;S-1-5-32-544)", acl)
         self.assertIn(user, dacl(self.current / ENTRY))
         previous = dacl(self.current)
         with self.assertRaises(FileExistsError):
