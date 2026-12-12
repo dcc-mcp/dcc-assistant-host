@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from dcc_assistant_host import bundle  # noqa: E402
+from dcc_assistant_host import bundle, motion_archive  # noqa: E402
 
 # Bound packaging work and avoid Windows path aliases/streams and non-regular files.
 MAX_BYTES = 128 * 1024 * 1024
@@ -41,9 +41,14 @@ def stage(archive, destination, pin):
         raise ValueError("Destination already exists; stage into a clean checkout.")
     if archive.name != pin.filename or archive.stat().st_size > MAX_BYTES:
         raise ValueError("Incorrect archive name or size")
+    limit = min(MAX_BYTES, 8 * 1024 * 1024)
+    if archive.stat().st_size > limit or pin == motion_archive.MOTION:
+        # The desktop kit must apply the same exact-byte policy as Unreal.
+        motion_archive.read_pinned(archive, pin)
+        limit = min(MAX_BYTES, motion_archive.SIZE)
     with archive.open("rb") as source:
-        blob = source.read(MAX_BYTES + 1)
-    if len(blob) > MAX_BYTES or hashlib.sha256(blob).hexdigest() != pin.sha256:
+        blob = source.read(limit + 1)
+    if len(blob) > limit or hashlib.sha256(blob).hexdigest() != pin.sha256:
         raise ValueError("Archive SHA-256 mismatch")
     with tempfile.TemporaryDirectory(dir=str(destination.parent)) as scratch:
         out = Path(scratch) / "web"

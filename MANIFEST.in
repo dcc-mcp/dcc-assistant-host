@@ -1,4 +1,4 @@
-include LICENSE NOTICE README.md justfile vx.toml integration-lock.json
+include LICENSE NOTICE README.md justfile vx.toml integration-lock.json motion-candidate.lock.json
 recursive-include docs *.md
 recursive-include launch *.py *.ps1
 recursive-include tools *.py
