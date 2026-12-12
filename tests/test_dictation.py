@@ -276,9 +276,15 @@ class DictationBridgeTests(unittest.TestCase):
             "sessionId": SESSION,
             "recordingId": RECORDING,
         }
-        tickets = [self.bridge.submit(intent, self.nonce) for _ in range(4)]
-        for ticket in tickets:
-            self.bridge._requests[ticket].result(timeout=2)
-        with patch("dcc_assistant_host.web_bridge.monotonic", lambda: 100.0):
+        # Use one clock throughout. Runner uptime is unrelated to ticket age.
+        with patch("dcc_assistant_host.web_bridge.monotonic", return_value=10.0) as clock:
+            tickets = [self.bridge.submit(intent, self.nonce) for _ in range(4)]
+            for ticket in tickets:
+                self.bridge._requests[ticket].result(timeout=2)
+            clock.return_value = 14.0  # Supersedes reads, not dictation results.
+            self.assertIsNone(self.bridge.submit({"type": "read"}, self.nonce))
             self.assertIsNone(self.bridge.submit(intent, self.nonce))
-        self.assertEqual(len(self.bridge._requests), 4)
+            self.assertEqual(set(self.bridge._requests), set(tickets))
+            clock.return_value = 75.0  # Collection deadline has now elapsed.
+            self.assertTrue(self.bridge.submit({"type": "read"}, self.nonce))
+            self.assertTrue(set(tickets).isdisjoint(self.bridge._requests))
