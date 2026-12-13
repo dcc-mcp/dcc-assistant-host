@@ -22,12 +22,12 @@ finally:
 FORMAT = "private-maya-adapter-v1"
 REPOSITORY = "https://github.com/dcc-mcp/dcc-mcp-maya"
 VERSION = "0.9.49"
-COMMIT = "a9b13d0a1f7b178e750eb085eded1d8e7b987b96"
-COMMIT_SHA256 = "c17ebedecbdc7bbc6c2c1ec041d936c0f2314589e9944ef5894124e1df52a5b1"
-PLUGIN_SHA256 = "6fc95c8b214295554d34589dd1b751f293e82d16f841468690cb10a9a2cc5065"
+COMMIT = "1f0cf66eed17fe84513fa0bb753c14227f08feb2"
+COMMIT_SHA256 = "c1ad855acf9f175c1cfacca2b8a26c9ad59b06577a61b01dc19bbc998d1ed130"
+PLUGIN_SHA256 = "73ad331c231e51fce1746a896f27ebbcb76b05d28abdfb14b95519105dd71558"
 # SHA-256 of core._json(core._inventory(blobs)) in Git path space. This binds
 # the name, length and SHA-256 of every package resource, plug-in and license.
-SOURCES_SHA256 = "cc70533ddb830d0d1fb232849b9c118da7de53977adbe23bed2d14e7b93ef202"
+SOURCES_SHA256 = "1d18056ff4646ba397ef870a6635715d5ef9773923964777104000783592276f"
 PACKAGE = "src/dcc_mcp_maya/"
 PLUGIN_SOURCE = "maya/plugin/dcc_mcp_maya_plugin.py"
 PLUGIN = "plug-ins/dcc_mcp_maya_plugin.py"

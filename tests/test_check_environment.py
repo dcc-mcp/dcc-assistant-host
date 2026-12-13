@@ -1,0 +1,140 @@
+"""Offline, inert files only. Loading an installed module would fail the tests."""
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import struct
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "tools/check_environment.py"
+SPEC = importlib.util.spec_from_file_location("buddy_check", str(SCRIPT))
+check = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(check)
+installer = check.installer
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class EnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name).resolve()
+        self.kit = self.folder / "私人 工作区" / "current"
+        self.kit.mkdir(parents=True)
+        self.native = self.folder / "extra"
+        self.home = self.folder / "isolated"
+        self.descriptor = self.home / "run" / "assistant-v1.json"
+        self.descriptor.parent.mkdir(parents=True)
+        env = patch.dict(os.environ, CUEMESH_HOME=str(self.home))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def install(self, standalone=False):
+        web = digest(b"reviewed")
+        data = {
+            installer.ENTRY: b"<html/>",
+            installer.MARKER: (web + "\n").encode(),
+            "python/maya_assistant/__init__.py": b"raise RuntimeError('never import me')",
+            "python/maya_assistant/plug_ins/maya_ai_assistant_plugin.py": b"plugin",
+            "python/auroraview_maya/__init__.py": b"raise RuntimeError('never import me')",
+            "launch/open_maya.py": b"raise RuntimeError('never launch me')",
+        }
+        service = None
+        if standalone:
+            binary = b"not executable"
+            service = {"name": "dcc-buddy-service.exe", "sha256": digest(binary)}
+            data[installer.SERVICE] = binary
+            data[installer.SERVICE_MARKER] = (digest(binary) + "\n").encode()
+        for name, content in data.items():
+            dest = self.kit / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+        manifest = json.dumps(
+            {
+                "web": {"version": "0.1.6", "sha256": web},
+                "service": service,
+                "files": {k: digest(v) for k, v in data.items()},
+            }
+        ).encode()
+        (self.kit / "manifest.json").write_bytes(manifest)
+        self.pin = digest(manifest)
+        receipt = installer._receipt(self.kit.parent, {"current": self.pin})
+        (self.kit.parent / installer.RECEIPT).write_bytes(receipt)
+
+    def test_linked_kit_has_no_missing_service_and_checks_exact_host(self):
+        self.install()
+        result = check.diagnose(self.kit, "maya", "desktop", manifest_sha256=self.pin)
+        self.assertNotIn("service", result["checks"])
+        self.assertEqual(result["checks"]["entrypoints"], "available")
+        self.assertEqual(result["checks"]["auroraViewExtension"], "missing")
+        self.assertFalse(result["runtimeVerified"])
+        self.assertEqual(result["integrity"], "release")
+        other = check.diagnose(self.kit, "blender", "standalone")
+        self.assertEqual(other["checks"]["entrypoints"], "missing")
+        self.assertEqual(other["checks"]["service"], "missing")
+        self.assertEqual(other["integrity"], "local_receipt")
+
+    def test_standalone_idle_and_changed_binary(self):
+        self.install(standalone=True)
+        result = check.diagnose(self.kit, "maya", "standalone")
+        self.assertEqual(result["checks"]["service"], "available")
+        self.assertEqual(result["checks"]["brokerDescriptor"], "on_demand")
+        (self.kit / installer.SERVICE).write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            check.diagnose(self.kit, "maya", "standalone")
+
+    def test_untrusted_kit_or_changed_files_fail_closed_without_disclosing_paths(self):
+        self.install()
+        with self.assertRaises(ValueError):
+            check.diagnose(self.kit, "maya", "desktop", manifest_sha256="a" * 64)
+        (self.kit / installer.ENTRY).write_text("changed")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = check.main(["--kit", str(self.kit), "--host", "maya"])
+        self.assertEqual(code, 1)
+        self.assertNotIn(str(self.folder), output.getvalue())
+        self.assertEqual(list(json.loads(output.getvalue())), ["error"])
+
+    def test_exact_descriptor_shape_without_network_or_url_disclosure(self):
+        self.install()
+        url = "http://127.0.0.1:1234/assistant/v1"
+        for version, endpoint, expected in [
+            (1, url, "available"),
+            (True, url, "invalid"),
+            (1, url + "?grant=private", "invalid"),
+            (1, url.replace("1234", "70000"), "invalid"),
+            (1, url.replace("127.0.0.1", "localhost"), "invalid"),
+        ]:
+            with self.subTest(endpoint=endpoint):
+                self.descriptor.write_text(json.dumps({"version": version, "endpoint": endpoint}))
+                report = check.diagnose(self.kit, "maya", "desktop")
+                self.assertEqual(report["checks"]["brokerDescriptor"], expected)
+                self.assertNotIn("127.0.0.1", json.dumps(report))
+                self.assertNotIn("private", json.dumps(report))
+        self.descriptor.write_bytes(b" " * 4097)
+        self.assertEqual(check._desktop_descriptor(), "invalid")
+
+    def test_native_check_distinguishes_adapter_extension_architecture_and_loader(self):
+        self.install()
+        for name in ("dcc_mcp_maya", "auroraview", "dcc_mcp_core"):
+            folder = self.native / name
+            folder.mkdir(parents=True)
+            (folder / "__init__.py").write_text("raise RuntimeError('unexpected import')")
+        (self.native / "auroraview/_core.pyd").write_bytes(
+            b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
+        )
+        (self.native / "dcc_mcp_core/_core.pyd").write_bytes(b"MZ")
+        result = check.diagnose(self.kit, "maya", "desktop", [self.native])
+        self.assertEqual(result["checks"]["dccAdapter"], "available")
+        self.assertEqual(result["checks"]["auroraViewExtension"], "win_amd64")
+        self.assertEqual(result["checks"]["coreExtension"], "invalid")
+        self.assertFalse(result["runtimeVerified"])

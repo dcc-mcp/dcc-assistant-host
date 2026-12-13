@@ -45,10 +45,15 @@ class AssistantSurface:
         self._timer.start(500)
 
     def _start_navigation(self):
+        if self._closed:
+            return
+        self._timer.start(500)
         self._navigation_observed = True
         self._page_loaded = False
 
     def _finish_navigation(self, success):
+        if self._closed:
+            return
         self._navigation_observed = True
         self._page_loaded = success and self._view.current_url in ("", assistant_entry_url())
 
@@ -72,7 +77,14 @@ class AssistantSurface:
     def _attach(self):
         # Qt can run timers reentrantly while creating the native WebView.
         # Wait for the initial document before binding or evaluating JS.
-        if self._closed or not self._can_attach():
+        if self._closed:
+            return
+        # Broker recovery belongs to the verified document. Stop polling Qt
+        # view properties after its handshake, including when the tab is hidden.
+        if self._bridge is not None and self._bridge.document_ready is True:
+            self._timer.stop()
+            return
+        if not self._can_attach():
             return
         if self._bridge is not None:
             self._bridge.bootstrap()

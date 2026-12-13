@@ -92,7 +92,8 @@ class AuroraViewRuntimeTests(unittest.TestCase):
         result = self.stage()
         manifest = av.verify(self.dest, result["manifest_sha256"])
         self.assertEqual(manifest["source"]["commit"], av.PR)
-        self.assertEqual(len(manifest["source"]["files"]), 4)
+        self.assertEqual(manifest["source"]["pull_requests"], [580, 582])
+        self.assertEqual(set(manifest["source"]["files"]), {"python/" + name for name in av.PATCH})
         runtime = self.dest / "python"
         self.assertEqual((runtime / av.NATIVE).read_bytes(), NATIVE)
         for path, data in self.after.items():

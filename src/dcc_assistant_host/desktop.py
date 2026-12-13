@@ -14,18 +14,32 @@ from collections import Counter
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _ROUTE = "/assistant/v1"
+_WRITE_TIMEOUT = 60
 _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_NOTE = 2048
 _MAX_TEXT = 4096
 _MAX_IMAGE = 1024 * 1024
+_MAX_REPLY = 32768
+_MAX_FIELD = 256
 _TURN_FIELDS = {"referenceSessionIds", "skillIds", "attachments"}
 _DIRECTIONS = {"handoffTargetId": "targets", "handoffId": "handoffs"}
 _ACTIONS = {"openSession": "open", "createSession": "create", "send": "send", "cancel": "cancel"}
+_WORKSPACE_OPERATIONS = {"chooseWorkspace": "chooseWorkspace", "clearWorkspace": "clearWorkspace"}
+_INSPECTION_KINDS = frozenset({"structure", "modelViews"})
+_INSPECTION_FIELDS = frozenset({"nodeName", "attribute"})
+_DICTATION_ACTIONS = frozenset({"start", "read", "finish", "cancel"})
+_DICTATION_LANGUAGES = frozenset({"zh-CN", "en-US"})
+_DICTATION_STATES = frozenset({"starting", "listening", "finishing", "ended", "cancelled", "error"})
+_DICTATION_TEXT_LIMIT = 8192
+_DICTATION_ERROR_LIMIT = 64
+_ACTIVE_STATUSES = frozenset({"queued", "running", "retry_wait", "cancel_requested"})
+_TERMINAL_EVENTS = frozenset({"prompt.completed", "prompt.failed", "prompt.cancelled"})
+_RECONNECT_INTERVAL = 2.0
 _SERVICE = Path(__file__).resolve().parent / "_native" / "dcc-buddy-service.exe"
 _service_lock = threading.Lock()
 _service_process = None
@@ -81,6 +95,51 @@ def _fits(value, limit):
 
 def _nonblank(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _workspace(row):
+    """Project only the verified top-level workspace selection."""
+    if not isinstance(row, dict) or row.get("supported") is not True:
+        return None
+    result = {"supported": True}
+    feature = row.get("progressAttempts")
+    if type(feature) is bool:
+        result["progressAttempts"] = feature
+    selected = row.get("selected")
+    if selected is not None:
+        if not isinstance(selected, dict):
+            return None
+        workspace_id = canonical_id(selected.get("id"))
+        label = selected.get("label")
+        if (
+            workspace_id is None
+            or not isinstance(label, str)
+            or not 1 <= len(label) <= 96
+            or any(char in label for char in "/\\\x00")
+            or any(ord(char) < 32 or ord(char) == 127 for char in label)
+        ):
+            return None
+        result["selected"] = {"id": workspace_id, "label": label}
+    return result
+
+
+def _inspection_kind(skill):
+    if not isinstance(skill, dict):
+        return None
+    kind = skill.get("inspection")
+    return kind if isinstance(kind, str) and kind in _INSPECTION_KINDS else None
+
+
+def _inspection_value(value, *, node=False):
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str) or not 1 <= len(value) <= 512:
+        raise ValueError("Invalid inspection input")
+    path = value[1:] if node and value.startswith("|") else value
+    parts = re.split(r"[|:]", path) if node else [path]
+    if not all(re.fullmatch(r"[^\W\d]\w*", part) for part in parts):
+        raise ValueError("Expected an exact object or field name")
+    return value
 
 
 def _identity(row):
@@ -171,6 +230,9 @@ def _composer(raw, local, session, handoff_version):
             key = skill["id"]
             label = skill.get("label")
             item = {"id": key, "label": label if _nonblank(label) else key}
+            kind = _inspection_kind(skill)
+            if kind is not None:
+                item["inspection"] = kind
             if isinstance(skill.get("detail"), str):
                 item["detail"] = skill["detail"]
             skills.setdefault(key, item)
@@ -232,9 +294,15 @@ def _selected_ids(values, available, limit):
 class _TurnOptions:
     """Keep IDs and byte limits from one idle snapshot, independent of the mutable view."""
 
-    def __init__(self, composer, references):
+    def __init__(self, composer, references, workspace=None):
         self.references = references
+        self.workspace = workspace
         self.skills = {item["id"] for item in composer["skills"]}
+        self.inspections = {
+            item["id"]: _inspection_kind(item)
+            for item in composer["skills"]
+            if _inspection_kind(item) is not None
+        }
         self.text_limit = composer["attachmentBytes"]
         self.image_limit = composer["imageBytes"]
         self.choices = {
@@ -242,8 +310,10 @@ class _TurnOptions:
             for key, field in _DIRECTIONS.items()
         }
 
-    def select(self, context):
-        fields = context.keys() - _TURN_FIELDS
+    def select(self, context, workspace_id=None, skill_id=None):
+        fields = context.keys() - _TURN_FIELDS - {"workspaceId"}
+        if "inspection" in context:
+            fields = fields - {"inspection"}
         if (
             not _TURN_FIELDS.issubset(context)
             or len(fields) > 1
@@ -261,16 +331,51 @@ class _TurnOptions:
             context["referenceSessionIds"], self.references, 0 if fields else 8
         )
         result["skillIds"] = _selected_ids(context["skillIds"], self.skills, 0 if outgoing else 1)
+        inspection = context.get("inspection")
+        inspection_kind = (
+            self.inspections.get(result["skillIds"][0]) if result["skillIds"] else None
+        )
+        if inspection_kind and fields:
+            raise ValueError("Scene evidence cannot be combined with a handoff")
+        if inspection is not None:
+            if (
+                outgoing
+                or len(result["skillIds"]) != 1
+                or result["skillIds"][0] != skill_id
+                or result["skillIds"][0] not in self.inspections
+                or not isinstance(inspection, dict)
+                or set(inspection) - _INSPECTION_FIELDS
+            ):
+                raise ValueError("Inspection is not available for this turn")
+            kind = self.inspections[result["skillIds"][0]]
+            node_name = _inspection_value(inspection.get("nodeName"), node=True)
+            attribute = _inspection_value(inspection.get("attribute"))
+            if kind != "structure" and inspection.get("attribute") not in (None, ""):
+                raise ValueError("Inspection attribute is not available for this skill")
+            if node_name is not None or attribute is not None:
+                projected = {}
+                if node_name is not None:
+                    projected["nodeName"] = node_name
+                if attribute is not None:
+                    projected["attribute"] = attribute
+                result["inspection"] = projected
         files = context["attachments"]
         if not isinstance(files, list) or len(files) > (0 if outgoing else 8):
             raise ValueError("Invalid attachments for this turn")
-        image_limit = 0 if fields else self.image_limit
+        image_limit = 0 if fields or inspection_kind == "modelViews" else self.image_limit
+        selected = self.workspace.get("selected") if self.workspace else None
+        if workspace_id is not None and (
+            selected is None or workspace_id != selected["id"] or fields
+        ):
+            raise ValueError("The selected workspace is no longer available")
         result["attachments"] = []
         for file in files:
             item = _attachment(file, self.text_limit, image_limit)
             if item["encoding"] == "base64":
                 image_limit = 0
             result["attachments"].append(item)
+        if workspace_id is not None:
+            result["workspaceId"] = workspace_id
         return result
 
 
@@ -287,7 +392,104 @@ def _confirm_delivery(response):
     raise UnconfirmedHandoff("Unable to confirm delivery. Check the receipt before retrying.")
 
 
-def desktop_endpoint():
+def _dictation(value, session, recording):
+    """Project one bounded dictation response without routing audio or files."""
+    if not isinstance(value, dict) or set(value) - {
+        "instanceId",
+        "sessionId",
+        "recordingId",
+        "state",
+        "text",
+        "partial",
+        "error",
+    }:
+        return None
+    if (
+        value.get("recordingId") != recording
+        or value.get("instanceId", session[0]) != session[0]
+        or value.get("sessionId", session[1]) != session[1]
+        or not isinstance(value.get("state"), str)
+        or value["state"] not in _DICTATION_STATES
+    ):
+        return None
+    result = {
+        "instanceId": session[0],
+        "sessionId": session[1],
+        "recordingId": recording,
+        "state": value["state"],
+    }
+    for key in ("text", "partial"):
+        text = value.get(key, "")
+        if (
+            not isinstance(text, str)
+            or len(text) > _DICTATION_TEXT_LIMIT
+            or len(text.encode("utf-16-le", "surrogatepass")) > _DICTATION_TEXT_LIMIT * 2
+        ):
+            return None
+        result[key] = "" if value["state"] in ("cancelled", "error") else text
+    error = value.get("error")
+    if error is not None:
+        if not isinstance(error, str) or not 1 <= len(error) <= _DICTATION_ERROR_LIMIT:
+            return None
+        if any(char in error for char in "\\\r\n") or value["state"] not in ("error", "cancelled"):
+            return None
+        result["error"] = error
+    return result
+
+
+def _display_preferences(value):
+    """Project only the workbench's display choices, never the settings store."""
+    if (
+        not isinstance(value, dict)
+        or type(value.get("version")) is not int
+        or value["version"] != 1
+    ):
+        return None
+    prefs = {"version": 1}
+    for field, allowed in (
+        ("theme", ("dark", "light")),
+        ("chatFont", ("codex-sans", "antigravity-sans", "crisp-medium")),
+        ("reasoningDisplayMode", ("hidden", "minimal", "steps_only", "expanded")),
+    ):
+        if value.get(field) not in allowed:
+            return None
+        prefs[field] = value[field]
+    if "dictationLocale" in value:
+        language = value["dictationLocale"]
+        if not isinstance(language, str) or language not in _DICTATION_LANGUAGES:
+            return None
+        prefs["dictationLocale"] = language
+    return prefs
+
+
+def _dictation_capability(value):
+    """Expose just the installed, supported recognizers. A single locale is valid."""
+    if not isinstance(value, dict) or value.get("supported") is not True:
+        return None
+    languages = value.get("languages")
+    if (
+        not isinstance(languages, list)
+        or not 1 <= len(languages) <= len(_DICTATION_LANGUAGES)
+        or any(not isinstance(lang, str) or lang not in _DICTATION_LANGUAGES for lang in languages)
+        or len(set(languages)) != len(languages)
+    ):
+        return None
+    return {
+        "supported": True,
+        "languages": [lang for lang in ("zh-CN", "en-US") if lang in languages],
+    }
+
+
+def _descriptor_identity(info, raw):
+    return (
+        getattr(info, "st_dev", 0),
+        getattr(info, "st_ino", 0),
+        getattr(info, "st_mtime_ns", 0),
+        hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def desktop_endpoint(*, with_identity=False):
     home = os.environ.get("CUEMESH_HOME")
     if not home:
         user = os.environ.get("USERPROFILE") or os.environ.get("HOME") or tempfile.gettempdir()
@@ -295,6 +497,8 @@ def desktop_endpoint():
     descriptor = Path(home) / "run" / "assistant-v1.json"
     with descriptor.open("rb") as source:
         raw = source.read(4097)
+        if with_identity:
+            identity = _descriptor_identity(os.fstat(source.fileno()), raw)
     if len(raw) > 4096:
         raise ValueError("Assistant endpoint descriptor is too large")
     endpoint = json.loads(raw)
@@ -311,6 +515,8 @@ def desktop_endpoint():
         or address.fragment
     ):
         raise ValueError("Assistant endpoint must be an exact loopback address")
+    if with_identity:
+        return address.port, identity
     return address.port
 
 
@@ -331,6 +537,12 @@ class DesktopSession:
             raise RuntimeError("The originating host process changed")
         headers = {"Content-Type": "application/json"}
         if self._grant is not None:
+            # The endpoint can be replaced while reading a progress page, closing a
+            # panel or finishing a recording. Never carry an old bearer across it.
+            if self._endpoint_identity is not None:
+                port, _ = self._refresh_endpoint(allow_reconnect=False)
+                if port != self._port or self._grant is None:
+                    raise RuntimeError("The Assistant connection changed")
             headers["Authorization"] = "Bearer " + self._grant
         envelope = {
             "version": 1,
@@ -360,25 +572,85 @@ class DesktopSession:
         finally:
             connection.close()
 
-    def _connect(self):
+    def _connect(self, *, force=False):
         now = monotonic()
-        if now < self._next_connect:
+        # Dedup is scoped to one broker generation: _refresh_endpoint clears the
+        # flag and cooldown when the descriptor identity changes, so a new broker
+        # can always bootstrap even after a failed prior request.
+        if not force and now < self._next_connect:
             raise RuntimeError("Waiting to reconnect to Desktop")
         self._next_connect = now + 2
-        if self._requested:
+        if not force and self._requested:
             raise RuntimeError("Open the Assistant again to request a new grant")
         self._requested = True
         try:
             negotiated = self._post("bootstrap", {}, timeout=60)
             grant = negotiated.get("grant")
-        except (_DesktopRejected, OSError, http.client.HTTPException):
+        except Exception:
+            # Any failed request must leave the dedup state clear so the next
+            # read (or a broker switch) can request a fresh grant.
             self._requested = False
             raise
         if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
+            self._requested = False
             raise RuntimeError("Desktop did not issue a valid Assistant grant")
         self._grant = grant
         feature = negotiated.get("handoffVersion")
         self._handoff_version = 1 if type(feature) is int and feature == 1 else None
+
+    def _clear_authorization(self, *, notify=True):
+        if self._session_id:
+            self._reconnected = {"previousSessionId": self._session_id}
+        if notify:
+            self._cancel_dictation()
+        else:
+            self._dictation_recording = None
+            self._dictation_session = None
+        self._grant = None
+        self._session_id = None
+        self._requested = False
+        self._handoff_version = None
+        self._options = None
+        self._next_connect = 0.0
+        self._workspace = None
+        self._dictation = None
+        self._dictation_session = None
+        self._partial_replies = {}
+        self._run_key = None
+        self._run_attempt = None
+        self._event_cursor = -1
+        self._partial_reply = ""
+        self._idle_cursors = {}
+        self._active_run = None
+        self._refresh_run = None
+        self._cursor_trusted = False
+        self._session_current = False
+
+    def _refresh_endpoint(self, *, allow_reconnect):
+        """Resolve the current broker generation without reusing stale grants."""
+        try:
+            endpoint = desktop_endpoint(with_identity=True)
+        except (ValueError, OSError):
+            self._clear_authorization(notify=False)
+            self._endpoint_identity = None
+            raise
+        if isinstance(endpoint, tuple) and len(endpoint) == 2:
+            port, identity = endpoint
+        else:
+            port, identity = endpoint, ("port", endpoint)
+        if identity == self._endpoint_identity:
+            return port, False
+        # A new broker generation is a fresh bootstrap opportunity even if the
+        # previous attempt never yielded a grant. Do not carry its cooldown or
+        # outstanding-request flag onto the new endpoint.
+        changed = self._endpoint_identity is not None
+        if changed and not allow_reconnect:
+            self._clear_authorization(notify=False)
+            raise RuntimeError("The Assistant is disconnected")
+        if changed:
+            self._clear_authorization(notify=False)
+        self._endpoint_identity = identity
+        return port, changed
 
     def _reset_connection(self, port):
         self._port = port
@@ -388,11 +660,119 @@ class DesktopSession:
         self._handoff_version = None
         self._options = None
         self._next_connect = 0
+        self._partial_replies = {}
         self._run_key = None
+        self._run_attempt = None
         self._event_cursor = -1
         self._partial_reply = ""
+        self._idle_cursors = {}
+        self._active_run = None
+        self._refresh_run = None
+        self._cursor_trusted = False
+        self._session_current = False
+        self._workspace = None
+        self._dictation = None
+        self._dictation_recording = None
+        self._dictation_session = None
+        self._endpoint_identity = None
+        self._reconnected = None
 
-    def _snapshot(self):
+    def _remember_idle_cursor(self, snapshot):
+        after = snapshot.get("after")
+        if not self._session_id or type(after) is not int or after < -1:
+            return
+        self._idle_cursors[self._session_id] = after
+        self._cursor_trusted = True
+        if len(self._idle_cursors) > 8:
+            self._idle_cursors.pop(next(iter(self._idle_cursors)))
+
+    def _begin_run(self, run_key, attempt=None):
+        if run_key == self._run_key and attempt == self._run_attempt:
+            return
+        self._run_key = run_key
+        self._run_attempt = attempt
+        self._event_cursor = self._idle_cursors.get(self._session_id, -1)
+        self._cursor_trusted = self._session_id in self._idle_cursors
+        parked = self._partial_replies.pop(self._session_id, None)
+        if parked and parked["runKey"] == run_key and parked["attempt"] == attempt:
+            self._partial_reply = parked["text"]
+            # The parked text came from events before the cursor we restore; do
+            # not trust incremental deltas from older positions twice.
+            self._cursor_trusted = False
+        else:
+            self._partial_reply = ""
+
+    def _consume_events(self, run_key, session_id, *, incremental=False):
+        cursor = self._event_cursor
+        page = self._post("events", {"sessionId": session_id, "after": cursor})
+        after = page.get("after")
+        events = page.get("events")
+        if (
+            type(after) is not int
+            or after < -1
+            or after < cursor
+            or not isinstance(events, list)
+            or page.get("sessionId") != session_id
+        ):
+            return False, True
+        sequences = [event.get("seq") for event in events if isinstance(event, dict)]
+        if any(type(seq) is int for seq in sequences):
+            if any(type(seq) is not int for seq in sequences):
+                return False, True
+            previous = -1
+            for seq in sequences:
+                if seq <= previous or seq > after:
+                    return False, True
+                previous = seq
+        accepted = []
+        refresh = False
+        trusted_page = False
+        for event in events:
+            if not isinstance(event, dict):
+                refresh = True
+                continue
+            seq = event.get("seq")
+            kind = event.get("type")
+            data = event.get("data")
+            if not isinstance(data, dict):
+                refresh = True
+                continue
+            owner = data.get("runKey")
+            if type(seq) is int and seq <= cursor:
+                continue
+            if owner != run_key:
+                if incremental and kind == "prompt.delta" and type(seq) is int:
+                    # Catch up under an authoritative snapshot before changing turns.
+                    return False, True
+                continue
+            generation = data.get("attempt")
+            if self._run_attempt is not None:
+                if type(generation) is not int or generation < self._run_attempt:
+                    continue
+                if generation > self._run_attempt:
+                    return False, True
+            if kind == "prompt.delta":
+                delta = data.get("delta")
+                if not isinstance(delta, str):
+                    refresh = True
+                    continue
+                if type(seq) is int:
+                    trusted_page = True
+                elif not self._cursor_trusted:
+                    continue
+                accepted.append(delta)
+            elif kind in _TERMINAL_EVENTS:
+                refresh = True
+        if refresh:
+            return False, True
+        for delta in accepted:
+            self._partial_reply = (self._partial_reply + delta)[-_MAX_REPLY:]
+        if trusted_page:
+            self._cursor_trusted = True
+        self._event_cursor = after
+        return bool(accepted), False
+
+    def _snapshot(self, reconnected=False):
         selection = {"sessionId": self._session_id}
         if self._handoff_version == 1:
             selection["handoffVersion"] = 1
@@ -400,7 +780,7 @@ class DesktopSession:
         runs = snapshot["runs"]
         latest = runs[-1] if runs else None
         status = latest["status"] if latest else None
-        active = status in {"queued", "running", "retry_wait", "cancel_requested"}
+        active = status in _ACTIVE_STATUSES
         view = {key: snapshot[key] for key in ("agent", "sessions", "sessionId", "messages")}
         agent = view["agent"]["id"]
         sessions = {
@@ -410,6 +790,20 @@ class DesktopSession:
         }
         selected = self._session_id
         current = selected == view["sessionId"] and selected in sessions
+        self._session_current = current
+        notice = self._reconnected
+        if notice is not None and notice.get("previousSessionId") == selected:
+            notice = None
+        self._reconnected = None
+        self._workspace = _workspace(snapshot.get("workspace"))
+        if self._workspace is not None:
+            view["workspace"] = self._workspace
+        preferences = _display_preferences(snapshot.get("preferences"))
+        if preferences is not None:
+            view["preferences"] = preferences
+        self._dictation = _dictation_capability(snapshot.get("dictation"))
+        if self._dictation is not None:
+            view["dictation"] = self._dictation
         view.update(
             connected=True,
             instanceId=self._instance["instanceId"],
@@ -417,6 +811,9 @@ class DesktopSession:
             canSend=current and not active,
             canCancel=active and status != "cancel_requested",
         )
+        if notice is not None:
+            view["reconnected"] = True
+            view["previousSessionId"] = notice["previousSessionId"]
         if isinstance(snapshot.get("composer"), dict):
             view["composer"] = _composer(
                 snapshot["composer"],
@@ -425,27 +822,55 @@ class DesktopSession:
                 self._handoff_version,
             )
             if view["canSend"]:
-                self._options = _TurnOptions(view["composer"], sessions - {selected})
-        if active:
-            view["pending"] = self._pending_turn(latest["runKey"], view["messages"])
-        elif status == "failed":
-            view["notice"] = {
-                "kind": "error",
-                "text": "本轮执行失败，请检查 Desktop 的模型运行环境。",
+                self._options = _TurnOptions(
+                    view["composer"], sessions - {selected}, self._workspace
+                )
+        if active and current:
+            run_key = latest["runKey"]
+            self._active_run = {
+                "sessionId": selected,
+                "runKey": run_key,
+                "status": status,
+                "attempt": latest.get("attempt"),
             }
+            attempt = latest.get("attempt")
+            if attempt is not None and (type(attempt) is not int or not 0 <= attempt < 2**53):
+                raise RuntimeError("Invalid run attempt")
+            self._begin_run(run_key, attempt)
+            view["pending"] = self._pending_turn(run_key, view["messages"])
+            if attempt is not None:
+                view["pending"]["attempt"] = attempt
+        else:
+            previous = self._active_run
+            if status == "failed":
+                view["notice"] = {
+                    "kind": "error",
+                    "text": "本轮执行失败，请检查 Desktop 的模型运行环境。",
+                }
+            if previous and previous.get("sessionId") == selected:
+                self._refresh_run = previous
+            self._active_run = None
+            self._run_key = None
+            self._run_attempt = None
+            self._event_cursor = -1
+            self._partial_reply = ""
+        if self._dictation_recording is not None and not view["canSend"]:
+            self._cancel_dictation()
+        if current:
+            self._remember_idle_cursor(snapshot)
         return view
 
     def _pending_turn(self, run_key, messages):
-        if run_key != self._run_key:
-            self._run_key = run_key
-            self._event_cursor = -1
-            self._partial_reply = ""
-        page = self._post("events", {"sessionId": self._session_id, "after": self._event_cursor})
-        for event in page["events"]:
-            data = event["data"]
-            if event["type"] == "prompt.delta" and data.get("runKey") == run_key:
-                self._partial_reply = (self._partial_reply + data["delta"])[-32768:]
-        self._event_cursor = page["after"]
+        self._cursor_trusted = True
+        changed, refresh = self._consume_events(run_key, self._session_id)
+        if refresh:
+            self._active_run = None
+            self._refresh_run = {
+                "sessionId": self._session_id,
+                "runKey": run_key,
+                "status": "running",
+                **({"attempt": self._run_attempt} if self._run_attempt is not None else {}),
+            }
         user = next((message for message in reversed(messages) if message["role"] == "user"), {})
         return {
             "key": run_key,
@@ -453,6 +878,199 @@ class DesktopSession:
             "input": user.get("content", ""),
             "userMessageId": user.get("id"),
         }
+
+    def _progress(self, intent):
+        if set(intent) not in (
+            {"type", "sessionId", "runKey"},
+            {"type", "sessionId", "runKey", "attempt"},
+        ):
+            return None
+        session_id, run_key = intent["sessionId"], intent["runKey"]
+        attempt = intent.get("attempt")
+        if (
+            not _nonblank(session_id)
+            or not _nonblank(run_key)
+            or len(session_id) > _MAX_FIELD
+            or len(run_key) > _MAX_FIELD
+            or (attempt is not None and (type(attempt) is not int or attempt < 0))
+            or session_id != self._session_id
+            or not self._session_current
+            or self._port is None
+            or self._grant is None
+        ):
+            return None
+        try:
+            port, _ = self._refresh_endpoint(allow_reconnect=False)
+        except (OSError, RuntimeError, ValueError):
+            self._clear_authorization(notify=False)
+            return None
+        if port != self._port:
+            self._reset_connection(port)
+            return None
+        refresh_run = self._refresh_run
+        if (
+            refresh_run
+            and refresh_run.get("sessionId") == session_id
+            and refresh_run.get("runKey") == run_key
+            and refresh_run.get("attempt") == attempt
+        ):
+            self._refresh_run = None
+            return {
+                "instanceId": self._instance["instanceId"],
+                "sessionId": session_id,
+                "runKey": run_key,
+                **({"attempt": attempt} if attempt is not None else {}),
+                "refresh": True,
+            }
+        active = self._active_run
+        if (
+            not active
+            or active.get("sessionId") != session_id
+            or active.get("runKey") != run_key
+            or active.get("attempt") != attempt
+            or active.get("status") not in _ACTIVE_STATUSES
+        ):
+            return None
+        changed, refresh = self._consume_events(run_key, session_id, incremental=True)
+        if refresh:
+            self._active_run = None
+            self._refresh_run = None
+            return {
+                "instanceId": self._instance["instanceId"],
+                "sessionId": session_id,
+                "runKey": run_key,
+                **({"attempt": attempt} if attempt is not None else {}),
+                "refresh": True,
+            }
+        result = {
+            "instanceId": self._instance["instanceId"],
+            "sessionId": session_id,
+            "runKey": run_key,
+        }
+        if changed:
+            result["text"] = self._partial_reply
+        if attempt is not None:
+            result["attempt"] = attempt
+        return result
+
+    def _workspace_operation(self, intent, action):
+        expected = {"type", "sessionId"}
+        if action == "clearWorkspace":
+            expected.add("workspaceId")
+        if set(intent) != expected:
+            raise ValueError("Invalid workspace operation fields")
+        session_id = intent["sessionId"]
+        if (
+            not _nonblank(session_id)
+            or len(session_id) > _MAX_FIELD
+            or session_id != self._session_id
+            or not self._session_current
+            or self._port is None
+            or self._grant is None
+            or self._workspace is None
+            or self._workspace.get("supported") is not True
+        ):
+            raise RuntimeError("This Assistant does not support workspace selection")
+        selected = self._workspace.get("selected")
+        payload = {"sessionId": session_id}
+        if action == "clearWorkspace":
+            workspace_id = intent["workspaceId"]
+            if (
+                not _nonblank(workspace_id)
+                or len(workspace_id) > _MAX_FIELD
+                or selected is None
+                or canonical_id(workspace_id) != selected["id"]
+            ):
+                raise RuntimeError("The selected workspace changed")
+            payload["workspaceId"] = selected["id"]
+        try:
+            port, _ = self._refresh_endpoint(allow_reconnect=False)
+        except (OSError, RuntimeError, ValueError):
+            self._clear_authorization(notify=False)
+            raise
+        if port != self._port:
+            self._reset_connection(port)
+            raise RuntimeError("The Assistant connection changed")
+        self._post(_WORKSPACE_OPERATIONS[action], payload, timeout=_WRITE_TIMEOUT)
+        self._options = None
+        return self._snapshot()
+
+    def _cancel_dictation(self):
+        """Cancel an active recording against the session that started it."""
+        recording = self._dictation_recording
+        if recording is None or self._grant is None or self._port is None:
+            self._dictation_recording = None
+            self._dictation_session = None
+            return
+        session_id = self._dictation_session or self._session_id
+        payload = {"sessionId": session_id, "recordingId": recording, "action": "cancel"}
+        try:
+            self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        finally:
+            self._dictation_recording = None
+            self._dictation_session = None
+
+    def _dictation_operation(self, intent):
+        action = intent.get("action")
+        session_id = intent.get("sessionId")
+        recording = intent.get("recordingId")
+        if action not in _DICTATION_ACTIONS:
+            raise ValueError("Unsupported dictation action")
+        if canonical_id(recording) != recording:
+            raise ValueError("Invalid dictation recording ID")
+        try:
+            uuid_value = UUID(recording)
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError("Invalid dictation recording ID")
+        if uuid_value.version != 4:
+            raise ValueError("Dictation recording ID must be version 4")
+        expected = {"type", "action", "sessionId", "recordingId"}
+        if action == "start":
+            expected.add("language")
+            if intent.get("language") not in _DICTATION_LANGUAGES:
+                raise ValueError("Unsupported dictation language")
+        if set(intent) != expected or session_id != self._session_id:
+            raise ValueError("Invalid dictation intent")
+        if (
+            not self._session_current
+            or self._grant is None
+            or self._port is None
+            or self._active_run is not None
+        ):
+            raise RuntimeError("Dictation is unavailable for this conversation")
+        if not self._dictation:
+            raise RuntimeError("Dictation is unavailable for this conversation")
+        if action == "start" and (
+            self._dictation_recording is not None
+            or intent["language"] not in self._dictation["languages"]
+        ):
+            raise RuntimeError("The requested dictation session is unavailable")
+        if action != "start" and recording != self._dictation_recording:
+            raise RuntimeError("The dictation recording changed")
+        payload = {key: intent[key] for key in expected if key != "type"}
+        try:
+            port, _ = self._refresh_endpoint(allow_reconnect=False)
+        except (OSError, RuntimeError, ValueError):
+            self._clear_authorization(notify=False)
+            raise
+        if port != self._port:
+            self._reset_connection(port)
+            raise RuntimeError("The Assistant connection changed")
+        response = self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
+        projected = _dictation(response, (self._instance["instanceId"], session_id), recording)
+        if projected is None:
+            # The broker may still have a live recording. Keep the binding so a
+            # later cancel (or close) can release it against the original session.
+            raise RuntimeError("Unexpected dictation response")
+        if action == "start":
+            self._dictation_recording = recording
+            self._dictation_session = session_id
+        if projected["state"] in ("ended", "cancelled", "error"):
+            self._dictation_recording = None
+            self._dictation_session = None
+        return projected
 
     def _send(self, intent):
         text = intent.get("text")
@@ -466,6 +1084,7 @@ class DesktopSession:
         # outgoing cross-instance note keeps its own smaller cap.
         payload = {"sessionId": self._session_id, "text": text, "requestId": str(uuid4())}
         outgoing = False
+        workspace_id = None
         if "context" in intent:
             context = intent["context"]
             if not isinstance(context, dict):
@@ -474,7 +1093,40 @@ class DesktopSession:
                 raise RuntimeError("This connection does not support cross-instance references")
             if self._options is None:
                 raise RuntimeError("No current composer selections are available")
-            payload["context"] = self._options.select(context)
+            workspace_id = context.get("workspaceId")
+            if workspace_id is not None:
+                if intent.get("mode") != "coding" or not _nonblank(workspace_id):
+                    raise ValueError("Workspace selection requires coding mode")
+                selected = (self._workspace or {}).get("selected")
+                if (
+                    selected is None
+                    or workspace_id != selected["id"]
+                    or self._session_id is None
+                    or not self._session_current
+                ):
+                    raise RuntimeError("The selected workspace or conversation changed")
+            inspection = context.get("inspection")
+            if inspection is not None:
+                skill_ids = context.get("skillIds")
+                if (
+                    not isinstance(skill_ids, list)
+                    or len(skill_ids) != 1
+                    or self._options.inspections.get(skill_ids[0]) is None
+                    or self._session_id is None
+                    or not self._session_current
+                ):
+                    raise RuntimeError("The selected inspection skill changed")
+                image_files = [
+                    item
+                    for item in context.get("attachments", [])
+                    if isinstance(item, dict) and item.get("encoding") == "base64"
+                ]
+                if image_files and self._options.inspections[skill_ids[0]] == "modelViews":
+                    raise ValueError("Model views cannot be combined with an image attachment")
+            skill_id = context["skillIds"][0] if len(context.get("skillIds", [])) == 1 else None
+            payload["context"] = self._options.select(
+                context, workspace_id=workspace_id, skill_id=skill_id
+            )
             outgoing = "handoffTargetId" in context
         if outgoing and not _fits(text, _MAX_NOTE):
             raise ValueError("Invalid turn text or UTF-8 size")
@@ -486,51 +1138,107 @@ class DesktopSession:
         try:
             return self._dispatch(intent)
         except _DesktopRejected as error:
-            if error.status == 401:
-                self._reset_connection(self._port)
+            if error.status in (401, 403):
+                self._clear_authorization(notify=False)
+                self._next_connect = monotonic() + _RECONNECT_INTERVAL
             raise
 
     def _dispatch(self, intent):
         action = intent["type"]
+        if action == "progress":
+            return self._progress(intent)
+        if action == "dictation":
+            return self._dictation_operation(intent)
+        if action in _WORKSPACE_OPERATIONS:
+            return self._workspace_operation(intent, action)
         if action == "read":
             self._options = None
-        if action == "read" or self._grant is not None:
             try:
-                port = desktop_endpoint()
-            except FileNotFoundError:
-                self._reset_connection(None)
-                if action == "read":
-                    _start_packaged_service()
-                raise
-            if port != self._port:
-                self._reset_connection(port)
-        if action == "read":
-            try:
-                if self._grant is None:
-                    self._connect()
-                return self._snapshot()
+                port, generation_changed = self._refresh_endpoint(allow_reconnect=True)
+                if port != self._port:
+                    self._port = port
+                if generation_changed or self._grant is None:
+                    if generation_changed:
+                        self._connect(force=True)
+                    else:
+                        self._connect()
+                return self._snapshot(generation_changed)
             except ConnectionRefusedError:
+                self._clear_authorization(notify=False)
                 _start_packaged_service()
                 raise
+            except (OSError, http.client.HTTPException):
+                _start_packaged_service()
+                raise
+            except ValueError:
+                self._clear_authorization(notify=False)
+                _start_packaged_service()
+                raise
+        if self._grant is not None:
+            try:
+                port, _ = self._refresh_endpoint(allow_reconnect=False)
+            except FileNotFoundError:
+                self._clear_authorization(notify=False)
+                raise
+            except _DesktopRejected:
+                self._clear_authorization(notify=False)
+                raise
+            if port != self._port:
+                self._clear_authorization(notify=False)
+                raise RuntimeError("The Assistant is disconnected")
         if self._grant is None:
             raise RuntimeError("The Assistant is disconnected")
-        if action in ("send", "cancel") and (
+        if action in ("send", "cancel", "chooseWorkspace", "clearWorkspace") and (
             not self._session_id or intent.get("sessionId") != self._session_id
         ):
             raise RuntimeError("The selected Assistant conversation changed")
         if action == "send":
-            return self._send(intent)
+            result = self._send(intent)
+            self._active_run = None
+            self._refresh_run = None
+            return result
         payload = {key: value for key, value in intent.items() if key != "type"}
         response = self._post(_ACTIONS[action], payload)
         self._options = None
+        if action == "cancel":
+            self._active_run = None
+            self._refresh_run = None
+        if action in ("createSession", "openSession"):
+            # Release any recording against its original session before switching,
+            # otherwise the old recording stays live and cannot be cancelled.
+            self._cancel_dictation()
+            # Park streamed text so reopening an active session does not lose it.
+            if self._session_id and self._run_key and self._partial_reply:
+                self._partial_replies[self._session_id] = {
+                    "runKey": self._run_key,
+                    "attempt": self._run_attempt,
+                    "text": self._partial_reply,
+                }
+                if len(self._partial_replies) > 8:
+                    self._partial_replies.pop(next(iter(self._partial_replies)))
         if action == "createSession":
             self._session_id = response["sessionId"]
+            self._session_current = False
         elif action == "openSession":
             self._session_id = payload["sessionId"]
+            self._session_current = False
+        if action in ("createSession", "openSession"):
+            self._active_run = None
+            self._refresh_run = None
+            self._run_key = None
+            self._run_attempt = None
+            self._event_cursor = -1
+            self._partial_reply = ""
 
     def close(self):
         if self._grant is None:
+            self._dictation_recording = None
+            self._dictation_session = None
             return
+        try:
+            self._cancel_dictation()
+        except (OSError, RuntimeError, ValueError):
+            pass
         try:
             self._post("revoke", {}, timeout=2)
         except (OSError, RuntimeError, ValueError):
@@ -540,3 +1248,9 @@ class DesktopSession:
             self._handoff_version = None
             self._options = None
             self._session_id = None
+            self._dictation_recording = None
+            self._dictation_session = None
+            self._active_run = None
+            self._refresh_run = None
+            self._session_current = False
+            self._reconnected = None

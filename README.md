@@ -2,6 +2,14 @@
 
 One Python bridge for the DCC Buddy panel in Maya, Houdini, 3ds Max, Blender and Unreal Editor. The host adapter owns the window. [AuroraView](https://github.com/try-auroraview/auroraview) renders the reviewed [DCC Assistant](https://github.com/dcc-mcp/dcc-assistant) web package. DCC-MCP Desktop or the local DCC Buddy service verifies the caller and manages the session.
 
+## Unified preview
+
+For the current 0.1.6 web bundle, use the [locked build](docs/build.md#build-the-unified-agent-ui).
+The SDK supports local dictation, optional Code projects, streaming progress,
+safe reconnection and explicit Maya inspection. The default wheel remains
+pinned to the baseline until a selected kit is assembled. See the
+[host requirements](docs/quickstart.md#connect-a-host) before installation.
+
 ## Choose an entry point
 
 | Host | What to install | Window owner |
@@ -19,7 +27,8 @@ The Python SDK supports Python 3.7+. Importing it never loads a DCC, Qt or Auror
 
 [Build a kit from pinned commits](docs/build.md#build-from-the-source-lock) with `python -I tools/build_workspace.py --fetch --output dcc-buddy.zip` from a prepared build environment. Select one host with `--host maya` or omit it to include all five. For a prepared local release, use the [offline installation instructions](docs/installer.md) with a verified kit. Install a compatible DCC-MCP adapter and the native AuroraView components for your host. The Python SDK wheel by itself does not include the Windows service or a model runtime. Unstaged source wheels leave the panel disconnected until an approved web bundle is present.
 
-- For a desktop session, enable `DCC_BUDDY_EMBEDDED_ASSISTANT=1` on a compatible DCC-MCP Desktop instance.
+- For a linked session, start the matching Windows Desktop. Isolated test sessions and older compatible clients require `DCC_BUDDY_EMBEDDED_ASSISTANT=1`. Use `0` to disable the local broker.
+- Run the [offline environment check](docs/quickstart.md#inspect-an-installation) to verify the installed files and locate missing native dependencies.
 - For use inside a DCC without the desktop window, set `DCC_BUDDY_AUTOSTART=1` for that DCC process and install the packaged service. A read can start it when the descriptor is missing. Repeated reads in one host share a launch attempt.
 
 Both options require the local DCC-MCP Gateway, the appropriate host adapter and a configured local model provider. The host and service must share the same per-user `CUEMESH_HOME`. The Windows service verifies the loopback TCP peer, user, host type, PID and full registered UUID. Chat grants remain in native memory. The bridge exposes bounded read, open, create, send and cancel operations. Losing registration or changing the selected session invalidates delivery. The service only admits the supported read-only scene tools.

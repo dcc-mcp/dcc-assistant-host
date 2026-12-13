@@ -24,7 +24,6 @@ from dcc_assistant_host import motion_archive as motion  # noqa: E402
 
 def _pin_candidate(source, hashes):
     """Replace only the two pin declarations in the private SDK build tree."""
-    lines = source.splitlines(keepends=True)
     replacements = {}
     for node in ast.parse(source).body:
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -36,16 +35,9 @@ def _pin_candidate(source, hashes):
                 replacements["_ASSETS"] = node
     if set(replacements) != {"PIN", "_ASSETS"}:
         raise ValueError("Review changed SDK pin declarations before building")
-    values = {
-        "PIN": (
-            "# Private source build. See integration-lock.json for the Web revision.\n"
-            f'PIN: Optional[Release] = Release("{motion.MOTION.version}", "{motion.MOTION.sha256}")'
-        ),
-        "_ASSETS": "_ASSETS = " + json.dumps(hashes, sort_keys=True, indent=4),
-    }
-    for name, node in sorted(replacements.items(), key=lambda pair: -pair[1].lineno):
-        lines[node.lineno - 1 : node.end_lineno] = [values[name] + "\n"]
-    return "".join(lines)
+    # Share the logical-line tokenizer with the kit builder. CPython 3.7
+    # does not expose AST end_lineno for multiline assignments.
+    return build_kit._kit_bundle(source.encode("utf-8"), motion.MOTION, hashes).decode("utf-8")
 
 
 def _prepare_sdk(scratch, hashes):

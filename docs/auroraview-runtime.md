@@ -1,8 +1,9 @@
 # Stage AuroraView for Maya and 3ds Max on Windows x64
 
-The private runtime `0.5.17+pr580.b8e1c6d72bf9` combines the official
+The private runtime `0.5.17+buddy.623765c8d3b1` combines the official
 [AuroraView 0.5.17 wheel](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.17)
-with four Python files from [PR #580](https://github.com/try-auroraview/auroraview/pull/580).
+with eight reviewed Python files from [PR #580](https://github.com/try-auroraview/auroraview/pull/580)
+and [PR #582](https://github.com/try-auroraview/auroraview/pull/582).
 The native extension still reports `0.5.17`. This is a local test deployment.
 No replacement wheel is built or published.
 
@@ -17,14 +18,13 @@ stage or verify. Use a separate new directory for each target.
 Supply a self-contained local clone of
 [try-auroraview/auroraview](https://github.com/try-auroraview/auroraview)
 containing both commits. The checked-out branch and working files are ignored.
-The release and PR can be fetched on a connected preparation machine before
+The release and integration branch can be fetched on a connected preparation machine before
 transferring the clone and wheels to the offline builder.
 
 - The [release commit](https://github.com/try-auroraview/auroraview/commit/c3f4ba27d00fe8b64735c0da7708ede5ec54e3fd)
   is `c3f4ba27d00fe8b64735c0da7708ede5ec54e3fd`.
-- The [pinned PR head](https://github.com/try-auroraview/auroraview/commit/b8e1c6d72bf95b83a76bc43adc5236f72425588c)
-  is `b8e1c6d72bf95b83a76bc43adc5236f72425588c`. It predates the release
-  version bump. Its `0.5.16` project metadata is deliberately excluded.
+- The [pinned integration commit](https://github.com/try-auroraview/auroraview/commit/623765c8d3b135501670a27f0909ce4db2c5c24e)
+  is `623765c8d3b135501670a27f0909ce4db2c5c24e`. It combines Qt child initialization, IPC-only dispatch, visibility-aware geometry, reduced hidden-tab IPC wakeups and Houdini owner-thread delivery.
 
 | Host CPython | Official Win64 release wheel | SHA-256 |
 | --- | --- | --- |
@@ -36,12 +36,12 @@ Use the original wheel name and a regular file with a single link. Copy a
 cached wheel to a private location if needed. Never edit a linked install.
 
 For example, prepare a fresh clone and wheelhouse on a connected machine.
-If the PR has moved, retain the pinned commit above in the transferred clone.
+If the branch has moved, retain the pinned commit above in the transferred clone.
 
 ```powershell
 git clone --no-checkout https://github.com/try-auroraview/auroraview.git .\sources\auroraview
-git -C .\sources\auroraview fetch origin refs/pull/580/head:refs/heads/av-pr580
-git -C .\sources\auroraview cat-file -t b8e1c6d72bf95b83a76bc43adc5236f72425588c
+git -C .\sources\auroraview fetch --no-auto-maintenance origin refs/heads/task/buddy-qt-compatibility:refs/heads/av-buddy
+git -C .\sources\auroraview cat-file -t 623765c8d3b135501670a27f0909ce4db2c5c24e
 gh release download auroraview-v0.5.17 --repo try-auroraview/auroraview --pattern 'auroraview-0.5.17-*-win_amd64.whl' --dir .\wheelhouse
 ```
 
@@ -53,7 +53,7 @@ For CPython 3.7 select the other wheel and change both the output and target.
 ```powershell
 $repo = '.\sources\auroraview'
 $wheel = '.\wheelhouse\auroraview-0.5.17-cp38-abi3-win_amd64.whl'
-$root = Join-Path $env:LOCALAPPDATA 'auroraview-pr580-py311'
+$root = Join-Path $env:LOCALAPPDATA 'auroraview-buddy-py311'
 $result = python -I -S -B .\tools\stage_auroraview_runtime.py stage --wheel $wheel --core-repo $repo --target-python 3.11 --output $root
 if ($LASTEXITCODE -ne 0) { throw 'Staging failed' }
 $receipt = $result | ConvertFrom-Json
@@ -69,10 +69,8 @@ links and unexpected directories. Keep other writers out of the staging parent.
 Discard an incomplete operation only after checking directory ownership.
 
 The builder checks the archive and native SHA-256, wheel layout, ABI tag,
-AMD64 PE header, RECORD hashes, license and Git object digests. The four
-release files must match the wheel byte for byte. The only replacements under
-`python/auroraview/` are `adapter/__init__.py`, `integration/qt/lifecycle.py`,
-`integration/qt/embedding.py` and `integration/qt/platforms/win.py`. The active
+AMD64 PE header, RECORD hashes, license and Git object digests. The eight
+release files must match the wheel byte for byte. The replacement list covers adapter registration, the Qt controller, lifecycle, embedding, event processing, the Windows backend and the Houdini thread dispatcher. The active
 `.dist-info` retains the dependency declarations and license, uses the local
 version and has a new RECORD. `upstream/` preserves the original metadata and
 SBOM outside the import path. `manifest.json` records the inputs, replacements

@@ -42,8 +42,8 @@ lack these APIs. The tool creates a **private directory for one target
 interpreter**. It never publishes or builds a replacement wheel, launches a
 host or server, runs pip, or changes an existing Python environment.
 
-The [Maya supervisor at a9b13d0](https://github.com/dcc-mcp/dcc-mcp-maya/blob/a9b13d0a1f7b178e750eb085eded1d8e7b987b96/src/dcc_mcp_maya/sidecar/_supervisor.py)
-uses the confirmation API. Its [GUI bootstrap](https://github.com/dcc-mcp/dcc-mcp-maya/blob/a9b13d0a1f7b178e750eb085eded1d8e7b987b96/src/dcc_mcp_maya/gui_bootstrap.py)
+The [Maya supervisor at a9b13d0](https://github.com/dcc-mcp/dcc-mcp-maya/blob/1f0cf66eed17fe84513fa0bb753c14227f08feb2/src/dcc_mcp_maya/sidecar/_supervisor.py)
+uses the confirmation API. Its [GUI bootstrap](https://github.com/dcc-mcp/dcc-mcp-maya/blob/1f0cf66eed17fe84513fa0bb753c14227f08feb2/src/dcc_mcp_maya/gui_bootstrap.py)
 uses the reuse decision. Check the actual Maya adapter revision. For example,
 [the supervisor at c1b2d97](https://github.com/dcc-mcp/dcc-mcp-maya/blob/c1b2d977443bdd0911bf1e534b0fdf715b5edf2f/src/dcc_mcp_maya/sidecar/_supervisor.py)
 does not call the confirmation helper. Staging Core alone cannot enable a
@@ -135,7 +135,7 @@ contract and its compatible UUID normalizer. It does not add the optional
 metadata-file writer, exchange package, newer server logic or native changes.
 Both the release and pinned project declare version 0.22.5.
 
-The [official Maya assembler](https://github.com/dcc-mcp/dcc-mcp-maya/blob/a9b13d0a1f7b178e750eb085eded1d8e7b987b96/packaging/assemble_mod.py)
+The [official Maya assembler](https://github.com/dcc-mcp/dcc-mcp-maya/blob/1f0cf66eed17fe84513fa0bb753c14227f08feb2/packaging/assemble_mod.py)
 binds the original wheel bytes to module provenance. Its checks should
 continue to reject a modified module ZIP. Core's
 [lite wheel builder](https://github.com/dcc-mcp/dcc-mcp-core/blob/9d5ba939444a31ed891da42c3cc9a3727834ff4c/scripts/build_py37_pure_wheel.py)
@@ -178,7 +178,7 @@ In that case the supervisor cannot import `confirm_sidecar_registration`
 and skips UUID generation when the caller supplies no ID.
 
 The tool places the unmodified
-[standard Maya plug-in](https://github.com/dcc-mcp/dcc-mcp-maya/blob/a9b13d0a1f7b178e750eb085eded1d8e7b987b96/maya/plugin/dcc_mcp_maya_plugin.py)
+[standard Maya plug-in](https://github.com/dcc-mcp/dcc-mcp-maya/blob/1f0cf66eed17fe84513fa0bb753c14227f08feb2/maya/plugin/dcc_mcp_maya_plugin.py)
 beside the private adapter and Core. Its `_ensure_package_importable()`
 chooses the sibling import directory, moves it to the front of `sys.path`
 and clears cached `dcc_mcp_maya` and `dcc_mcp_core` modules if a loaded
@@ -189,7 +189,7 @@ package comes from a different directory. Keep one module root per target.
 Use the `$root` and trusted `$receipt.manifest_sha256` from the Core stage
 above. The input must still pass the original Core verifier. Supply a
 self-contained local clone or linked worktree of `dcc-mcp/dcc-mcp-maya`
-containing commit `a9b13d0a1f7b178e750eb085eded1d8e7b987b96` (0.9.49).
+containing commit `1f0cf66eed17fe84513fa0bb753c14227f08feb2` (0.9.49).
 The checkout may have uncommitted edits. Only pinned Git objects are read.
 Use a trusted local Git executable and a fresh output path under an existing
 private parent outside the two inputs. Do not use a Maya installation,
@@ -236,7 +236,7 @@ The tool checks the raw commit and a SHA-256 inventory of 470 Git blobs
 covering paths, sizes and content digests. This includes the adapter's
 Python files, skill resources and schemas, the plug-in and
 `licenses/dcc-mcp-maya/LICENSE`. The plug-in SHA-256 is
-`6fc95c8b214295554d34589dd1b751f293e82d16f841468690cb10a9a2cc5065`.
+`73ad331c231e51fce1746a896f27ebbcb76b05d28abdfb14b95519105dd71558`.
 The module retains the Core license, notices, RECORD, `upstream/` evidence
 and the original manifest as `core-manifest.json`. Staging rechecks Core's
 RECORD against the relocated files. The only native extension

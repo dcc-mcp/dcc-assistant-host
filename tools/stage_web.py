@@ -42,14 +42,36 @@ def stage(archive, destination, pin):
     if archive.name != pin.filename or archive.stat().st_size > MAX_BYTES:
         raise ValueError("Incorrect archive name or size")
     limit = min(MAX_BYTES, 8 * 1024 * 1024)
-    if archive.stat().st_size > limit or pin == motion_archive.MOTION:
-        # The desktop kit must apply the same exact-byte policy as Unreal.
-        motion_archive.read_pinned(archive, pin)
-        limit = min(MAX_BYTES, motion_archive.SIZE)
+    editions = (
+        (motion_archive.MOTION, motion_archive.SIZE, None),
+        (motion_archive.LINKED, motion_archive.LINKED_SIZE, motion_archive._build_linked_files),
+        (motion_archive.UNIFIED, motion_archive.UNIFIED_SIZE, motion_archive._build_unified_files),
+        (motion_archive.STREAM, motion_archive.STREAM_SIZE, motion_archive._build_stream_files),
+        (
+            motion_archive.WORKSPACE,
+            motion_archive.WORKSPACE_SIZE,
+            motion_archive._build_workspace_files,
+        ),
+    )
+    installed = False
+    reader = None
+    for reviewed, size, candidate_reader in editions:
+        if pin is bundle.PIN and pin == reviewed:
+            installed = True
+        elif pin is reviewed and candidate_reader is not None:
+            reader = candidate_reader
+        else:
+            continue
+        limit = min(MAX_BYTES, size)
+        break
     with archive.open("rb") as source:
         blob = source.read(limit + 1)
     if len(blob) > limit or hashlib.sha256(blob).hexdigest() != pin.sha256:
         raise ValueError("Archive SHA-256 mismatch")
+    if installed:
+        motion_archive.read_pinned(archive, pin)
+    elif reader is not None:
+        reader(archive)
     with tempfile.TemporaryDirectory(dir=str(destination.parent)) as scratch:
         out = Path(scratch) / "web"
         out.mkdir()

@@ -2,23 +2,34 @@
 
 import json
 import logging
+import re
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 from uuid import uuid4
 
 from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _FIELDS = {
     "read": (),
+    "progress": ("sessionId", "runKey"),
+    "dictation": ("action", "sessionId", "recordingId"),
+    "chooseWorkspace": ("sessionId",),
+    "clearWorkspace": ("sessionId", "workspaceId"),
     "openSession": ("sessionId",),
     "createSession": ("agentId",),
     "send": ("sessionId", "text"),
     "cancel": ("sessionId", "runKey"),
 }
 _LOG = logging.getLogger(__name__)
+_MAX_OUTSTANDING = 4
+_COLLECT_TIMEOUT = 65.0
+_SUPERSEDED_READ_AGE = 3.0
+_DICTATION_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+_DICTATION_STATES = "(?:starting|listening|finishing|ended|cancelled|error)"
 
-_BOOTSTRAP = """
+_BOOTSTRAP = r"""
 (async () => {
   const entry = ENTRY;
   if (window.location.href !== entry) return;
@@ -34,18 +45,90 @@ _BOOTSTRAP = """
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const invoke = async intent => {
     if (window.location.href !== entry) throw new Error('Assistant document changed');
-    const ticket = await api.call('assistant.submit', {intent, nonce});
+    let ticket = await api.call('assistant.submit', {intent, nonce});
+    // A sparse offline poll can be older than the host's identity cache.
+    // The first rejected read starts a fresh nonblocking registration check.
+    // Recheck only an unadmitted read. Never replay a write or a lost reply.
+    if (!ticket && intent.type === 'read') {
+      await sleep(180);
+      if (window.location.href !== entry) throw new Error('Assistant document changed');
+      ticket = await api.call('assistant.submit', {intent, nonce});
+    }
     if (!ticket) throw new Error('Assistant session is unavailable');
-    for (let attempt = 0; attempt < 650; attempt++) {
+    const clock = () => typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now() : Date.now();
+    const deadline = clock() + 65000;
+    const backoff = [8, 16, 32, 64, 96, 250];
+    for (let attempt = 0; clock() < deadline; attempt++) {
       if (window.location.href !== entry) throw new Error('Assistant document changed');
       const reply = await api.call('assistant.collect', {ticket, nonce});
       if (reply.status === 'ok') return reply.value;
       if (reply.status === 'unconfirmed')
         throw new Error('Handoff posted but not confirmed; check the receipt');
       if (reply.status !== 'pending') throw new Error('Assistant request failed');
-      await sleep(100);
+      const delay = Math.min(backoff[Math.min(attempt, backoff.length - 1)],
+                             Math.max(0, deadline - clock()));
+      await sleep(delay);
     }
     throw new Error('Assistant request timed out');
+  };
+  const progress = async (sessionId, runKey, attempt) => {
+    if (typeof sessionId !== 'string' || typeof runKey !== 'string') return null;
+    const intent = attempt === undefined
+      ? {type: 'progress', sessionId, runKey}
+      : {type: 'progress', sessionId, runKey, attempt};
+    try {
+      const value = await invoke(intent);
+      if (!value || window.location.href !== entry) return null;
+      if (value.instanceId !== INSTANCE || value.sessionId !== sessionId
+          || value.runKey !== runKey
+          || (attempt !== undefined && value.attempt !== attempt)) return null;
+      return value;
+    } catch (error) {
+      return null;
+    }
+  };
+  const chooseWorkspace = sessionId => invoke({type: 'chooseWorkspace', sessionId});
+  const clearWorkspace = (sessionId, workspaceId) =>
+    invoke({type: 'clearWorkspace', sessionId, workspaceId});
+  const dictation = async intent => {
+    if (!intent || typeof intent !== 'object' || Array.isArray(intent)
+        || intent.type !== 'dictation') return null;
+    const action = intent.action;
+    if (action !== 'start' && action !== 'read' && action !== 'finish'
+        && action !== 'cancel') return null;
+    if (typeof intent.sessionId !== 'string' || !intent.sessionId) return null;
+    if (typeof intent.recordingId !== 'string'
+        || !/DICTATION_UUID_RE/.test(intent.recordingId)) return null;
+    const sent = {type: 'dictation', action, sessionId: intent.sessionId,
+                  recordingId: intent.recordingId};
+    if (action === 'start') {
+      if (intent.language !== 'zh-CN' && intent.language !== 'en-US') return null;
+      sent.language = intent.language;
+    } else if ('language' in intent) {
+      return null;
+    }
+    try {
+      const value = await invoke(sent);
+      if (!value || window.location.href !== entry
+          || value.instanceId !== INSTANCE
+          || value.sessionId !== sent.sessionId
+          || value.recordingId !== sent.recordingId
+          || !/DICTATION_STATE_RE/.test(value.state)
+          || typeof value.text !== 'string' || typeof value.partial !== 'string'
+          || value.text.length > 8192 || value.partial.length > 8192) return null;
+      const result = {recordingId: sent.recordingId, state: value.state,
+                      text: value.text, partial: value.partial};
+      if ('error' in value) {
+        if (typeof value.error !== 'string' || !value.error
+            || value.error.length > 64 || /[\\/\r\n]/.test(value.error)
+            || (value.state !== 'error' && value.state !== 'cancelled')) return null;
+        result.error = value.error;
+      }
+      return result;
+    } catch (error) {
+      return null;
+    }
   };
   try {
     const bundle = import(new URL('./host.js', ASSET_BASE).href);
@@ -63,6 +146,11 @@ _BOOTSTRAP = """
     }
     const unmount = mountHostAssistant(root, INSTANCE, {
       read: () => invoke({type: 'read'}),
+      readProgress: progress,
+      progressAttempts: true,
+      chooseWorkspace,
+      clearWorkspace,
+      dictation,
       dispatch: intent => invoke(intent),
     }, {surface: HOST_SURFACE});
     window.addEventListener('pagehide', unmount, {once: true});
@@ -92,6 +180,7 @@ class WebBridge:
         self._read_context = read_context
         self._host_surface = host_surface
         self._requests = {}
+        self._leases = {}
         self._lock = threading.Lock()
         self._closed = False
         self._ready = False
@@ -104,6 +193,11 @@ class WebBridge:
         self._view.bind_call("assistant.collect", self.collect)
         self._view.loadStarted.connect(self._reset)
         self.bootstrap()
+
+    @property
+    def document_ready(self):
+        """The current document answered its challenge and owns polling."""
+        return self._ready and not self._closed
 
     def bootstrap(self):
         if not self._closed and not self._ready and self._can_challenge():
@@ -122,6 +216,8 @@ class WebBridge:
             .replace("INSTANCE", json.dumps(self._instance_id))
             .replace("NONCE", json.dumps(self._nonce))
             .replace("HOST_SURFACE", json.dumps(self._host_surface))
+            .replace("DICTATION_UUID_RE", "^" + _DICTATION_UUID + "$")
+            .replace("DICTATION_STATE_RE", "^" + _DICTATION_STATES + "$")
         )
 
     def _reset(self):
@@ -131,6 +227,7 @@ class WebBridge:
             for request in self._requests.values():
                 request.cancel()
             self._requests.clear()
+            self._leases.clear()
 
     def _same_registration(self):
         context = self._read_context()
@@ -170,32 +267,87 @@ class WebBridge:
             and self._matches_nonce(nonce)
         )
 
+    def _recover_capacity(self, operation):
+        """A paused WebView can lose collect callbacks while workers finish.
+
+        Only release a completed ticket. A newer full read can supersede
+        an abandoned read, never a mutation. Mutations retain their full
+        collection window and are never sent a second time.
+        """
+        if len(self._requests) < _MAX_OUTSTANDING:
+            return
+        now = monotonic()
+        for ticket, (created, read_only) in list(self._leases.items()):
+            age = now - created
+            expired = age >= _COLLECT_TIMEOUT
+            superseded = read_only and operation == "read" and age >= _SUPERSEDED_READ_AGE
+            if (expired or superseded) and self._requests[ticket].done():
+                del self._requests[ticket]
+                del self._leases[ticket]
+
     def submit(self, intent, nonce):
-        if not isinstance(intent, dict):
+        if type(intent) is not dict:
             return None
         operation = intent.get("type")
-        if not isinstance(operation, str) or operation not in _FIELDS:
+        if type(operation) is not str or operation not in _FIELDS:
             return None
         fields = _FIELDS[operation]
         accepted = {"type", *fields}
         if operation == "send" and "context" in intent:
             context = intent["context"]
-            if not isinstance(context, dict) or len(json.dumps(context)) > 1600 * 1024:
+            if type(context) is not dict:
+                return None
+            try:
+                context_size = len(json.dumps(context))
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                return None
+            if context_size > 1600 * 1024:
                 return None
             accepted.add("context")
+        if operation == "send" and "mode" in intent:
+            if type(intent["mode"]) is not str or intent["mode"] not in ("simple", "coding"):
+                return None
+            accepted.add("mode")
+        if operation == "progress" and "attempt" in intent:
+            if type(intent["attempt"]) is not int or intent["attempt"] < 0:
+                return None
+            accepted.add("attempt")
+        if operation == "dictation":
+            action = intent.get("action")
+            if type(action) is not str or action not in ("start", "read", "finish", "cancel"):
+                return None
+            if action == "start":
+                accepted.add("language")
+                language = intent.get("language")
+                if type(language) is not str or language not in ("zh-CN", "en-US"):
+                    return None
+            recording = intent.get("recordingId")
+            if (
+                type(recording) is not str
+                or len(recording) != 36
+                or re.fullmatch(_DICTATION_UUID, recording) is None
+            ):
+                return None
         if intent.keys() != accepted:
             return None
         if any(not isinstance(intent[key], str) or not intent[key] for key in fields):
             return None
-        if any(len(intent[key]) > (32768 if key == "text" else 256) for key in fields):
+        if any(
+            len(intent[key]) > (32768 if operation == "send" and key == "text" else 256)
+            for key in fields
+        ):
             return None
         with self._lock:
-            if len(self._requests) >= 4 or not self._authorized_view(nonce):
+            if not self._authorized_view(nonce):
                 return None
             if not self._same_registration():
                 return None
+            self._recover_capacity(operation)
+            if len(self._requests) >= _MAX_OUTSTANDING:
+                return None
             ticket = uuid4().hex
             self._requests[ticket] = self._worker.submit(self._transport.call, dict(intent))
+            self._leases[ticket] = (monotonic(), operation in ("read", "progress"))
             return ticket
 
     def collect(self, ticket, nonce):
@@ -210,6 +362,7 @@ class WebBridge:
             if not request.done():
                 return {"status": "pending"}
             del self._requests[ticket]
+            del self._leases[ticket]
         if self._same_registration():
             try:
                 return {"status": "ok", "value": request.result()}
@@ -231,5 +384,6 @@ class WebBridge:
             for request in self._requests.values():
                 request.cancel()
             self._requests.clear()
+            self._leases.clear()
             self._worker.submit(self._transport.close)
         self._worker.shutdown(wait=False)

@@ -96,6 +96,29 @@ class TestSurface(unittest.TestCase):
         tick()
         bridge.return_value.bootstrap.assert_not_called()
 
+    @patch.object(surface, "WebBridge")
+    def test_verified_document_stops_idle_timer_and_navigation_rearms_it(self, bridge):
+        view = Mock(current_url=surface.assistant_entry_url(), is_loading=False)
+        timer = Mock()
+        source = SimpleNamespace(instance_id="bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", dcc="maya")
+        panel = surface.AssistantSurface(view, lambda _: timer, lambda: source)
+        self.addCleanup(panel.close)
+        panel._finish_navigation(True)
+        panel._attach()
+        bridge.return_value.document_ready = True
+        panel._attach()
+        timer.stop.assert_called_once_with()
+        bridge.return_value.bootstrap.assert_not_called()
+        timer.start.reset_mock()
+        panel._start_navigation()
+        timer.start.assert_called_once_with(500)
+        bridge.return_value.document_ready = False
+        panel._attach()
+        bridge.return_value.bootstrap.assert_not_called()
+        panel._finish_navigation(True)
+        panel._attach()
+        bridge.return_value.bootstrap.assert_called_once_with()
+
 
 class TestHost(unittest.TestCase):
     def test_panel_width_tracks_logical_dpi_and_caps_desktop_width(self):
