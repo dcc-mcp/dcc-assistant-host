@@ -78,7 +78,7 @@ const sleep=async delay=>{
 (async()=>{
   assert.equal(await invoke({type:'read'}),42);
   assert.deepEqual([submits,collects,delays],[2,1,1]);
-  for(const type of ['send','createSession','cancel','openSession','progress',
+  for(const type of ['send','postRunInput','createSession','cancel','openSession','progress',
                      'chooseWorkspace','clearWorkspace']){
     submits=collects=delays=0;
     await assert.rejects(invoke({type}));

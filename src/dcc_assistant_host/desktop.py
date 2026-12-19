@@ -16,6 +16,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from . import run_input
 from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _ROUTE = "/assistant/v1"
@@ -761,6 +762,9 @@ class DesktopSession:
                 elif not self._cursor_trusted:
                     continue
                 accepted.append(delta)
+            elif kind == "prompt.cancel_requested" and self._active_run:
+                if self._active_run["status"] != "cancel_requested":
+                    refresh = True
             elif kind in _TERMINAL_EVENTS:
                 refresh = True
         if refresh:
@@ -840,6 +844,17 @@ class DesktopSession:
             view["pending"] = self._pending_turn(run_key, view["messages"])
             if attempt is not None:
                 view["pending"]["attempt"] = attempt
+            if (
+                self._active_run is not None
+                and latest.get("canSubmitInput") is True
+                and not snapshot.get("notice")
+                and not snapshot.get("outcome")
+                and latest.get("sessionId") == selected
+                and status != "cancel_requested"
+                and run_input.valid_scope(selected, run_key, attempt)
+            ):
+                self._active_run["canSubmitInput"] = True
+                view["canSubmitInput"] = True
         else:
             previous = self._active_run
             if status == "failed":
@@ -1072,6 +1087,28 @@ class DesktopSession:
             self._dictation_session = None
         return projected
 
+    def _post_run_input(self, intent):
+        if intent.keys() != {"type", "request"}:
+            raise ValueError("Unexpected run input fields")
+        payload = run_input.checked_payload(intent["request"])
+        active = self._active_run
+        if (
+            not self._session_current
+            or self._session_id != payload["sessionId"]
+            or self._dictation_recording is not None
+            or not active
+            or active.get("canSubmitInput") is not True
+            or any(active.get(k) != payload[k] for k in ("sessionId", "runKey", "attempt"))
+        ):
+            raise RuntimeError("Run input unavailable for this attempt")
+        try:
+            reply = self._post("postRunInput", payload, timeout=_WRITE_TIMEOUT)
+        except _DesktopRejected as error:
+            if error.status in (404, 405, 409, 501):
+                raise run_input.Rejected(error.status) from None
+            raise
+        return run_input.receipt(reply, payload["runKey"])
+
     def _send(self, intent):
         text = intent.get("text")
         if not _nonblank(text):
@@ -1152,6 +1189,8 @@ class DesktopSession:
         if action in _WORKSPACE_OPERATIONS:
             return self._workspace_operation(intent, action)
         if action == "read":
+            if self._active_run:
+                self._active_run.pop("canSubmitInput", None)
             self._options = None
             try:
                 port, generation_changed = self._refresh_endpoint(allow_reconnect=True)
@@ -1188,6 +1227,8 @@ class DesktopSession:
                 raise RuntimeError("The Assistant is disconnected")
         if self._grant is None:
             raise RuntimeError("The Assistant is disconnected")
+        if action == "postRunInput":
+            return self._post_run_input(intent)
         if action in ("send", "cancel", "chooseWorkspace", "clearWorkspace") and (
             not self._session_id or intent.get("sessionId") != self._session_id
         ):
