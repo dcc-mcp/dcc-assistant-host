@@ -89,6 +89,8 @@ class TestRunInput(unittest.TestCase):
             lambda: Mock(dcc="maya", instance_id=INSTANCE),
             "maya",
         )
+        # Drain the asynchronous revoke before restoring the HTTP test double.
+        self.addCleanup(bridge._worker.shutdown, wait=True)
         self.addCleanup(bridge.close)
         return bridge
 
