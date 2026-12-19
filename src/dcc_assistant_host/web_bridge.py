@@ -9,10 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from uuid import uuid4
 
+from . import run_input
 from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _FIELDS = {
     "read": (),
+    "postRunInput": (),
     "progress": ("sessionId", "runKey"),
     "dictation": ("action", "sessionId", "recordingId"),
     "chooseWorkspace": ("sessionId",),
@@ -63,6 +65,8 @@ _BOOTSTRAP = r"""
       if (window.location.href !== entry) throw new Error('Assistant document changed');
       const reply = await api.call('assistant.collect', {ticket, nonce});
       if (reply.status === 'ok') return reply.value;
+      if (intent.type === 'postRunInput' && reply.status === 'rejected')
+        throw Object.assign(new Error('Run input rejected'), {status: reply.code});
       if (reply.status === 'unconfirmed')
         throw new Error('Handoff posted but not confirmed; check the receipt');
       if (reply.status !== 'pending') throw new Error('Assistant request failed');
@@ -151,7 +155,11 @@ _BOOTSTRAP = r"""
       chooseWorkspace,
       clearWorkspace,
       dictation,
-      dispatch: intent => invoke(intent),
+      postRunInput: request => invoke({type: 'postRunInput', request}),
+      dispatch: intent => {
+        if (intent.type === 'postRunInput') throw new Error('Use the dedicated input operation');
+        return invoke(intent);
+      },
     }, {surface: HOST_SURFACE});
     window.addEventListener('pagehide', unmount, {once: true});
   } catch (error) {
@@ -293,6 +301,14 @@ class WebBridge:
             return None
         fields = _FIELDS[operation]
         accepted = {"type", *fields}
+        if operation == "postRunInput":
+            accepted.add("request")
+            try:
+                payload = run_input.checked_payload(intent.get("request"))
+            except ValueError:
+                return None
+            # Detach nested fields before queuing work on the transport thread.
+            intent = {**intent, "request": {**intent["request"], **payload}}
         if operation == "send" and "context" in intent:
             context = intent["context"]
             if type(context) is not dict:
@@ -366,6 +382,8 @@ class WebBridge:
         if self._same_registration():
             try:
                 return {"status": "ok", "value": request.result()}
+            except run_input.Rejected as error:
+                return {"status": "rejected", "code": error.status}
             except UnconfirmedHandoff:
                 # A posted handoff without a typed receipt is a distinct,
                 # sanitized outcome: do not retry automatically and do not

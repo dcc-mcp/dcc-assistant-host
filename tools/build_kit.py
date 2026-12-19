@@ -283,6 +283,7 @@ def _package(wheels, archive, service, service_sha256, service_licenses, web_sha
         "motion_archive.py",
         "installer.py",
         "desktop.py",
+        "run_input.py",
         "surface.py",
         "web_bridge.py",
     ):

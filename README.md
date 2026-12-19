@@ -46,6 +46,27 @@ The [0.1.1 integration kit](docs/build.md#build-an-isolated-web-011-kit) can als
 
 The SDK checks the recipient UUID, host and PID. It accepts empty-note locators and legacy summaries, removes legacy note text from the web view and validates optional `clientId`, `contextId`, `recordId` and `kind` fields. Only the broker resolves the record and authorizes the operation. An outgoing delivery requires a `delivered` receipt with a complete handoff UUID and SHA-256. Check the receipt before manually retrying an uncertain delivery.
 
+## Active prompt follow-ups
+
+A web release containing [DCC Assistant #18](https://github.com/dcc-mcp/dcc-assistant/pull/18)
+can call the dedicated `postRunInput` callback. The existing web pins are unchanged.
+The DCC Buddy broker must also support the following extension of `/assistant/v1`.
+
+- Only the latest active `runs` row with matching `sessionId`, `runKey`, integer
+  `attempt` and explicit `canSubmitInput: true` enables the composer capability.
+  Older brokers and unconfirmed progress stay disabled.
+- The authenticated `postRunInput` operation carries `{sessionId, runKey, attempt, body}`.
+  The broker must recheck the grant, registration, conversation and current attempt,
+  then POST only `{content, idempotency_key}` to its private CueMesh
+  `/api/v1/runs/{id}/inputs`. This requires a CueMesh build supporting
+  [run inputs](https://github.com/dcc-mcp/cuemesh/issues/120).
+- The SDK returns only `run_id`, `outcome` and `reason`. A queued receipt can still
+  require approval. An ambiguous reply never triggers an automatic retry, approval,
+  cancellation or ordinary send. Explicit retries preserve the caller's key.
+
+Run `python -m unittest discover -s tests -p test_run_input.py -v` for the
+headless web gate and native broker protocol tests.
+
 ## Build and test
 
 See the [deployment kit build guide](docs/build.md) for the Desktop-connected and standalone variants.
