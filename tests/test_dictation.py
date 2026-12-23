@@ -1,5 +1,6 @@
 """Offline contracts for constrained local dictation pass-through."""
 
+import http.client
 import sys
 import unittest
 from pathlib import Path
@@ -246,6 +247,38 @@ class DictationSessionTests(unittest.TestCase):
         self.assertIsNone(self.host._grant)
         self.assertIsNone(self.host._dictation_recording)
         self.assertGreater(self.host._next_connect, 0)
+
+    def test_missing_agent_survives_dictation_cancel_http_error(self):
+        self.connect()
+        self.host._dictation_recording = RECORDING
+        self.host._dictation_session = SESSION
+
+        def post(operation, payload, timeout=10):
+            if operation == "getSnapshot":
+                return {**snapshot(), "agent": None}
+            self.assertEqual(operation, "dictation")
+            raise http.client.IncompleteRead(b"")
+
+        with patch.object(self.host, "_post", side_effect=post):
+            with self.assertRaisesRegex(RuntimeError, "identify"):
+                self.host.call({"type": "read"})
+        self.assertIsNone(self.host._grant)
+        self.assertIsNone(self.host._session_id)
+        self.assertIsNone(self.host._dictation_recording)
+        self.assertGreater(self.host._next_connect, 0)
+
+    def test_close_survives_dictation_cancel_http_error(self):
+        self.connect()
+        self.host._dictation_recording = RECORDING
+
+        def post(operation, payload, timeout=10):
+            raise http.client.BadStatusLine("bad")
+
+        with patch.object(self.host, "_post", side_effect=post):
+            self.host.close()
+        self.assertIsNone(self.host._grant)
+        self.assertIsNone(self.host._session_id)
+        self.assertIsNone(self.host._dictation_recording)
 
     def test_disconnect_releases_recording_before_revoke(self):
         self.connect()

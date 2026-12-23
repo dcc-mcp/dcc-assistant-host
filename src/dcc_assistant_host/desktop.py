@@ -602,30 +602,32 @@ class DesktopSession:
     def _clear_authorization(self, *, notify=True):
         if self._session_id:
             self._reconnected = {"previousSessionId": self._session_id}
-        if notify:
-            self._cancel_dictation()
-        else:
-            self._dictation_recording = None
+        try:
+            if notify:
+                self._cancel_dictation()
+            else:
+                self._dictation_recording = None
+                self._dictation_session = None
+        finally:
+            self._grant = None
+            self._session_id = None
+            self._requested = False
+            self._handoff_version = None
+            self._options = None
+            self._next_connect = 0.0
+            self._workspace = None
+            self._dictation = None
             self._dictation_session = None
-        self._grant = None
-        self._session_id = None
-        self._requested = False
-        self._handoff_version = None
-        self._options = None
-        self._next_connect = 0.0
-        self._workspace = None
-        self._dictation = None
-        self._dictation_session = None
-        self._partial_replies = {}
-        self._run_key = None
-        self._run_attempt = None
-        self._event_cursor = -1
-        self._partial_reply = ""
-        self._idle_cursors = {}
-        self._active_run = None
-        self._refresh_run = None
-        self._cursor_trusted = False
-        self._session_current = False
+            self._partial_replies = {}
+            self._run_key = None
+            self._run_attempt = None
+            self._event_cursor = -1
+            self._partial_reply = ""
+            self._idle_cursors = {}
+            self._active_run = None
+            self._refresh_run = None
+            self._cursor_trusted = False
+            self._session_current = False
 
     def _refresh_endpoint(self, *, allow_reconnect):
         """Resolve the current broker generation without reusing stale grants."""
@@ -1029,7 +1031,7 @@ class DesktopSession:
         payload = {"sessionId": session_id, "recordingId": recording, "action": "cancel"}
         try:
             self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
             pass
         finally:
             self._dictation_recording = None
@@ -1286,11 +1288,11 @@ class DesktopSession:
             return
         try:
             self._cancel_dictation()
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
             pass
         try:
             self._post("revoke", {}, timeout=2)
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
             pass
         finally:
             self._grant = None
