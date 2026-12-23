@@ -43,7 +43,7 @@ The 0.1.3, 0.1.4 and 0.1.5 locks remain available for earlier integrations.
 & $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.6 --archive "$release\dcc-assistant-web-0.1.6.zip" --output offline-016.zip
 ```
 
-The matching [Desktop broker and preview](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/6e7ad8e47ea1307519e2f53848736d38ce06a800)
+The matching [Desktop broker and preview](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/1b97cfad5f6d6c59befa24bb097b01ddffa56685)
 and [Maya adapter](https://github.com/dcc-mcp/dcc-mcp-maya/commit/1f0cf66eed17fe84513fa0bb753c14227f08feb2)
 are pinned as native inputs. Use the [Core 0.5.24 wheel](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.24)
 matching the host Python ABI. This kit includes AuroraView Maya 0.1.1,

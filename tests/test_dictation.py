@@ -245,6 +245,7 @@ class DictationSessionTests(unittest.TestCase):
         )
         self.assertIsNone(self.host._grant)
         self.assertIsNone(self.host._dictation_recording)
+        self.assertGreater(self.host._next_connect, 0)
 
     def test_disconnect_releases_recording_before_revoke(self):
         self.connect()

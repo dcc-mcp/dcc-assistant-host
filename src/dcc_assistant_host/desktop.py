@@ -787,6 +787,7 @@ class DesktopSession:
             or not _nonblank(snapshot["agent"].get("id"))
         ):
             self._clear_authorization()
+            self._next_connect = monotonic() + _RECONNECT_INTERVAL
             raise RuntimeError("Desktop did not identify the Assistant agent")
         runs = snapshot["runs"]
         latest = runs[-1] if runs else None
