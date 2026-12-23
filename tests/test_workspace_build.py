@@ -58,15 +58,69 @@ class WorkspaceBuildTests(unittest.TestCase):
         )
         changed = {name for name, value in packages.items() if value != locks["packages"][name]}
         self.assertEqual(changed, {"unreal-assistant"})
-        for version in (None, "0.1.0"):
-            base, pin, original = builder._locked_inputs(locks, None, version, None)
-            self.assertEqual(pin, default)
-            self.assertEqual(base["revision"], "4ffb0219b993012e86cd180c9955167a1ae3ffde")
-            self.assertEqual(
-                original["unreal-assistant"]["revision"], "bc212a8543fd9f4ab2f189ef89120038a17b0ed2"
-            )
+        base, pin, original = builder._locked_inputs(locks, None, "0.1.0", None)
+        self.assertEqual(pin, default)
+        self.assertEqual(base["revision"], "4ffb0219b993012e86cd180c9955167a1ae3ffde")
+        self.assertEqual(
+            original["unreal-assistant"]["revision"], "bc212a8543fd9f4ab2f189ef89120038a17b0ed2"
+        )
         self.assertEqual(locks, json.loads(builder.LOCK.read_bytes()))
         self.assertIs(builder.build_kit.bundle.PIN, default)
+
+    def test_default_kit_uses_the_shared_main_build_with_matching_host_packages(self):
+        locks = json.loads(builder.LOCK.read_bytes())
+        web, release, packages = builder._locked_inputs(locks, None, None, None)
+        self.assertEqual(release, builder.build_kit.motion_archive.LINKED)
+        self.assertEqual(web["ci_run"], "51216754418")
+        self.assertEqual(web["revision"], "a2e8340c957df5700e5bf29a17ae6cdba9dd6208")
+        for name, record in packages.items():
+            self.assertEqual(builder._identity(record)[0], locks["packages"][name]["repo"])
+        baseline = Path(builder.build_kit.bundle.PIN.filename)
+        self.assertEqual(builder._locked_inputs(locks, baseline, None, None)[1].version, "0.1.0")
+
+    def test_download_requires_a_matching_successful_main_push_and_locked_bytes(self):
+        web, release, _ = builder._locked_inputs(
+            json.loads(builder.LOCK.read_bytes()), None, None, None
+        )
+        run = {
+            "head_repository": {"full_name": web["repo"]},
+            "head_sha": web["revision"],
+            "head_branch": "main",
+            "path": ".github/workflows/verify.yml",
+            "event": "push",
+            "conclusion": "success",
+        }
+        for key, value in (
+            ("event", "pull_request"),
+            ("conclusion", "failure"),
+            ("head_sha", "a" * 40),
+            ("path", "other.yml"),
+            ("head_branch", "other"),
+            ("head_repository", {"full_name": "other/dcc-assistant"}),
+            ("head_repository", None),
+        ):
+            with self.subTest(key=key), patch.object(
+                builder, "_run", return_value=json.dumps({**run, key: value})
+            ) as request:
+                with self.assertRaisesRegex(ValueError, "locked main"):
+                    builder._ci_archive(web, release, Path("scratch"))
+                request.assert_called_once()
+
+        def download(args, capture=False):
+            if capture:
+                return json.dumps(run)
+            self.assertEqual(args[3], web["ci_run"])
+            self.assertEqual(args[7], "dcc-assistant-web-" + web["revision"])
+            destination = Path(args[-1])
+            destination.mkdir()
+            (destination / release.filename).write_bytes(b"wrong same-version build")
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            builder, "_run", side_effect=download
+        ), patch.object(builder, "_wheel") as build:
+            with self.assertRaisesRegex(ValueError, "archive SHA-256"):
+                builder.assemble(Path(temp) / "out.zip", fetch=True)
+            build.assert_not_called()
 
     def test_candidate_requires_reviewed_web_and_unreal_records(self):
         for change in ("missing_unreal", "other_host", "branch", "wrong_repo", "baseline_sha"):

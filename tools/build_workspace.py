@@ -202,6 +202,46 @@ def _web(source, release):
     return source / "artifacts" / release.filename
 
 
+def _ci_archive(web, release, scratch):
+    """Fetch the named main-push artifact. Its committed SHA-256 remains authoritative."""
+    repo, revision = _identity(web)
+    run_id = web["ci_run"]
+    if (
+        repo != "dcc-mcp/dcc-assistant"
+        or not isinstance(run_id, str)
+        or not re.fullmatch(r"[1-9][0-9]{0,19}", run_id)
+    ):
+        raise ValueError("Invalid web CI source")
+    run = json.loads(_run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"], capture=True))
+    if (
+        not isinstance(run, dict)
+        or not isinstance(run.get("head_repository"), dict)
+        or run["head_repository"].get("full_name") != repo
+        or run.get("head_sha") != revision
+        or run.get("head_branch") != "main"
+        or run.get("path") != ".github/workflows/verify.yml"
+        or run.get("event") != "push"
+        or run.get("conclusion") != "success"
+    ):
+        raise ValueError("Web CI run does not match the locked main build")
+    destination = scratch / "verified-web"
+    _run(
+        [
+            "gh",
+            "run",
+            "download",
+            run_id,
+            "--repo",
+            repo,
+            "--name",
+            "dcc-assistant-web-" + revision,
+            "--dir",
+            destination,
+        ]
+    )
+    return destination / release.filename
+
+
 def _locked_inputs(locks, archive, web_version, web_sha256):
     """Select the web source, archive pin and compatible host revisions as a unit."""
     default = build_kit.bundle.PIN
@@ -210,7 +250,7 @@ def _locked_inputs(locks, archive, web_version, web_sha256):
 
     # Preserve older --archive invocations. An explicit version must match the filename.
     if web_version is None:
-        web_version = default.version
+        web_version = locks["default_web_version"]
         if archive is not None:
             match = re.fullmatch(r"dcc-assistant-web-([0-9]+\.[0-9]+\.[0-9]+)\.zip", archive.name)
             if not match:
@@ -277,13 +317,16 @@ def assemble(
         raise ValueError("--web-sha256 requires an explicit --archive")
     web, release, records = _locked_inputs(locks, archive, web_version, web_sha256)
     if archive is None and not fetch:
-        raise ValueError("Offline builds require --archive. Use --fetch to rebuild the web ZIP.")
+        raise ValueError("Offline builds require --archive. Use --fetch for the locked web ZIP.")
     packages = list(selections(host, external_adapters))
     with tempfile.TemporaryDirectory(prefix="buddy-build-") as staging:
         scratch = Path(staging)
         roots = [p.resolve() for p in source_root]
         if archive is None:
-            archive = _web(_source(web, scratch, roots, fetch), release)
+            if "ci_run" in web:
+                archive = _ci_archive(web, release, scratch)
+            else:
+                archive = _web(_source(web, scratch, roots, fetch), release)
         # Fail before fetching hosts or running wheel backends. The kit builder
         # rechecks the exact bytes at staging and pins each unpacked asset.
         if build_kit.digest(build_kit.read(archive, stage_web.MAX_BYTES)) != release.sha256:
@@ -318,7 +361,7 @@ def main():
     parser.add_argument(
         "--web-version",
         choices=("0.1.0", "0.1.1", "0.1.3", "0.1.4", "0.1.5", "0.1.6"),
-        help="Locked web release (default: 0.1.0, or the exact --archive filename)",
+        help="Locked web release (default: workspace pin, or the exact --archive filename)",
     )
     parser.add_argument(
         "--web-sha256", help="Optional assertion for --archive. Must match the locked SHA-256."
@@ -326,7 +369,7 @@ def main():
     parser.add_argument(
         "--fetch",
         action="store_true",
-        help="Use Git for missing public revisions and npm for missing web assets",
+        help="Fetch missing sources and the locked CI archive (rebuild older web versions)",
     )
     parser.add_argument(
         "--external-adapters",

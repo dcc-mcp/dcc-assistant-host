@@ -18,7 +18,7 @@ $python = ".\.venv\Scripts\python.exe"
 
 ### Build the unified Agent UI
 
-Select web 0.1.6 for the current composer, local voice input, Code workspaces,
+New workspace builds select the 0.1.6 main build for scoped follow-ups, voice input, Code workspaces,
 responsive transcript and scoped editor reconnection. The lock pins the exact
 web source, the reviewed ZIP and the matching Unreal adapter. Each target
 uses the same archive. Omit the host argument for all five editor entry points.
@@ -28,18 +28,27 @@ uses the same archive. Omit the host argument for all five editor entry points.
 & $python -I -B tools/build_workspace.py --fetch --host maya --web-version 0.1.6 --output maya-016.zip
 ```
 
-For an offline build, supply the matching local clones and ZIP. The archive
-SHA-256 is `95dbde75099682510d2cd11c6620d0e7527b91401cb42843efcd708fbd710f6a`.
+The current kit uses the [successful main push](https://github.com/dcc-mcp/dcc-assistant/actions/runs/51216754418)
+at `a2e8340c957df5700e5bf29a17ae6cdba9dd6208`. This is a reviewed integration
+build. The archive has 112 members. Another build used the same version
+and a different hash. `--fetch` uses an authenticated GitHub CLI to check
+the source and download this exact artifact. Local Vite chunk names and
+contents can differ across platforms. Preserve a verified copy of the ZIP
+for use after CI artifact expiry. Supply it via `--archive` with matching
+local clones for an offline build. The archive
+SHA-256 is `a2ac5e8b8977a4d7b725f7b0d23a842dea64330e5878e9e6d2276ee7c07ee3b1`.
 The 0.1.3, 0.1.4 and 0.1.5 locks remain available for earlier integrations.
 
 ```powershell
 & $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.6 --archive "$release\dcc-assistant-web-0.1.6.zip" --output offline-016.zip
 ```
 
-The matching [Desktop broker](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/82625f3c298b0d202833bfe25c9697eada8b8050)
+The matching [Desktop broker and preview](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/1b97cfad5f6d6c59befa24bb097b01ddffa56685)
 and [Maya adapter](https://github.com/dcc-mcp/dcc-mcp-maya/commit/1f0cf66eed17fe84513fa0bb753c14227f08feb2)
-are pinned as native inputs. Use the [AuroraView staging guide](auroraview-runtime.md)
-for the host Python ABI. The 4.18 Unreal companion needs a separate native
+are pinned as native inputs. Use the [Core 0.5.24 wheel](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.24)
+matching the host Python ABI. This kit includes AuroraView Maya 0.1.1,
+Houdini 0.1.1 and 3ds Max 0.1.2. Blender uses its separately pinned beta
+source and needs Python 3.10 or newer. The 4.18 Unreal companion needs a separate native
 build. The Python launcher targets UE 5.5.
 
 When the local broker exits, the host invalidates its grant and continues
@@ -59,13 +68,13 @@ Build the **0.1.1 handoff candidate** for all five hosts in one command. The loc
 & $python -I -B tools/build_workspace.py --fetch --web-version 0.1.1 --output dcc-buddy-011.zip
 ```
 
-Omit `--web-version` to retain the **0.1.0 baseline**. Explicit `--web-version 0.1.0` selects the same inputs.
+Use `--web-version 0.1.0` to request the original SDK baseline explicitly.
 
 ```powershell
-& $python -I -B tools/build_workspace.py --fetch --output dcc-buddy-010.zip
+& $python -I -B tools/build_workspace.py --fetch --web-version 0.1.0 --output dcc-buddy-010.zip
 ```
 
-With `--fetch`, the builder fetches missing public commits through Git. When no archive is supplied, it verifies the front-end package version, runs `npm ci` from the committed lockfile with lifecycle scripts disabled, runs the Node unit tests and rebuilds the static ZIP. It checks the ZIP digest before building the wheels. This path does not launch a browser or require a prebuilt web ZIP.
+With `--fetch`, the builder fetches missing public commits through Git. For older locks without a CI run and no supplied archive, it verifies the front-end package version, runs `npm ci` from the committed lockfile with lifecycle scripts disabled, runs the Node unit tests and rebuilds the static ZIP. It checks the ZIP digest before building the wheels. This path does not launch a browser or require a prebuilt web ZIP.
 
 Pass `--host maya` for a single host or repeat `--host` to build a subset. Use `--external-adapters` only when the studio supplies the matching AuroraView adapters separately.
 
@@ -91,13 +100,13 @@ Use the emitted ZIP, manifest and installer checksums in the [offline installati
 The generic kit includes pure-Python host entry points and the verified frontend. Native wheels, licensed applications, Qt bindings, Gateway, DCC-MCP adapters and model credentials stay outside the kit. Match each runtime to the Python ABI inside its DCC.
 
 - [Maya Core staging](core-runtime.md) supplies the launch identity API absent from the original 0.22.5 distribution. The staging tool verifies every changed file and leaves the official wheel intact.
-- [AuroraView Qt staging](auroraview-runtime.md) supplies the child-window fixes and the non-probing registry lookup. The official native extension remains byte-identical.
+- For earlier kits, [AuroraView Qt staging](auroraview-runtime.md) supplies the child-window fixes and the non-probing registry lookup. The official native extension remains byte-identical.
 - [Blender](https://github.com/dcc-mcp/blender-assistant/blob/main/docs/offline-blender.md) has its own dependency set. Houdini and 3ds Max also require different Core version ranges. Use separate Python directories and never overwrite a shared wheel cache. With uv, specify `--link-mode copy` before staging anything that will be changed.
 - The [external Unreal 4.18 launcher](https://github.com/dcc-mcp/unreal-assistant/blob/main/docs/python-sidecar.md) runs with a native 64-bit CPython and verified local wheels. The older frozen reference is unnecessary.
 
 ## Verify the selected release
 
-The workspace commands above select one of these source sets. The top-level `web` and `packages` entries remain the baseline. The `web_variants["0.1.1"]` entry replaces only the web source and Unreal package for the candidate. Other package and native runtime revisions stay unchanged.
+The current set and earlier overrides are listed in `web_variants`. The tables below document the original two builds. The top-level `web` and `packages` entries remain the baseline. The `web_variants["0.1.1"]` entry replaces only the web source and Unreal package for the candidate. Other package and native runtime revisions stay unchanged.
 
 | Web version | dcc-mcp/dcc-assistant commit | dcc-mcp/unreal-assistant commit |
 | --- | --- | --- |
