@@ -1109,7 +1109,20 @@ class DesktopSession:
         if port != self._port:
             self._reset_connection(port)
             raise RuntimeError("The Assistant connection changed")
-        response = self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
+        if action == "start":
+            self._dictation_recording = recording
+            self._dictation_session = session_id
+        try:
+            response = self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
+        except _DesktopRejected:
+            if action == "start":
+                self._dictation_recording = None
+                self._dictation_session = None
+            raise
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            if action == "start":
+                self._cancel_dictation()
+            raise
         projected = _dictation(response, (self._instance["instanceId"], session_id), recording)
         if projected is None:
             # The broker may still have a live recording. Keep the binding so a
@@ -1292,6 +1305,8 @@ class DesktopSession:
             raise RuntimeError("The selected Assistant conversation changed")
         if action == "send":
             result = self._send(intent)
+            if self._options is not None:
+                self._options.model_selection = None
             self._active_run = None
             self._refresh_run = None
             return result

@@ -66,6 +66,22 @@ class ModelChoiceTests(unittest.TestCase):
             setattr(self.session, field, None)
         self.session._post.assert_not_called()
 
+    def test_send_closes_model_menu_but_keeps_composer_options(self):
+        options = SimpleNamespace(model_selection=("first", ("first", "second")), keep=True)
+        self.session._options = options
+        self.session._grant = "a" * 64
+        self.session._port = 1234
+        self.session._refresh_endpoint = Mock(return_value=(1234, False))
+        self.session._send = Mock(return_value={"runKey": "run"})
+        result = self.session._dispatch({"type": "send", "sessionId": "current", "text": "hello"})
+        self.assertEqual(result, {"runKey": "run"})
+        self.assertIsNone(options.model_selection)
+        self.assertTrue(options.keep)
+        self.assertIsNone(self.session._active_run)
+        with self.assertRaises(RuntimeError):
+            self.session._select_model(self.intent)
+        self.session._post.assert_not_called()
+
     def test_ambiguous_receipt_does_not_allow_automatic_retry(self):
         self.session._post.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
