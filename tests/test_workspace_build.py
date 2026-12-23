@@ -71,8 +71,8 @@ class WorkspaceBuildTests(unittest.TestCase):
         locks = json.loads(builder.LOCK.read_bytes())
         web, release, packages = builder._locked_inputs(locks, None, None, None)
         self.assertEqual(release, builder.build_kit.motion_archive.LINKED)
-        self.assertEqual(web["ci_run"], "50572466406")
-        self.assertEqual(web["revision"], "56de7efb95895610d6482db2ace62e659efc2d50")
+        self.assertEqual(web["ci_run"], "51216754418")
+        self.assertEqual(web["revision"], "a2e8340c957df5700e5bf29a17ae6cdba9dd6208")
         for name, record in packages.items():
             self.assertEqual(builder._identity(record)[0], locks["packages"][name]["repo"])
         baseline = Path(builder.build_kit.bundle.PIN.filename)

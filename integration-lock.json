@@ -67,14 +67,14 @@
     "0.1.6": {
       "web": {
         "repo": "dcc-mcp/dcc-assistant",
-        "revision": "56de7efb95895610d6482db2ace62e659efc2d50",
-        "sha256": "afc980dd44fa295091cb3eee6cfcbaf0ad87d5cf807bc92252e3597e9d5e59d8",
-        "ci_run": "50572466406"
+        "revision": "a2e8340c957df5700e5bf29a17ae6cdba9dd6208",
+        "sha256": "a2ac5e8b8977a4d7b725f7b0d23a842dea64330e5878e9e6d2276ee7c07ee3b1",
+        "ci_run": "51216754418"
       },
       "packages": {
         "unreal-assistant": {
           "repo": "dcc-mcp/unreal-assistant",
-          "revision": "a8c62dbceaf1b537a0eb77608149bc370c288e28"
+          "revision": "98f6b812549d6154c84faed302efd2f25e00839a"
         },
         "maya-assistant": {
           "repo": "dcc-mcp/maya-assistant",
@@ -152,7 +152,7 @@
   "native": {
     "desktop": {
       "repo": "dcc-mcp/dcc-mcp-desktop",
-      "revision": "6e7ad8e47ea1307519e2f53848736d38ce06a800"
+      "revision": "1b97cfad5f6d6c59befa24bb097b01ddffa56685"
     },
     "maya-adapter": {
       "repo": "dcc-mcp/dcc-mcp-maya",

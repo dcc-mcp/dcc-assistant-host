@@ -28,15 +28,15 @@ uses the same archive. Omit the host argument for all five editor entry points.
 & $python -I -B tools/build_workspace.py --fetch --host maya --web-version 0.1.6 --output maya-016.zip
 ```
 
-The current kit uses the [successful main push](https://github.com/dcc-mcp/dcc-assistant/actions/runs/50572466406)
-at `56de7efb95895610d6482db2ace62e659efc2d50`. This is a reviewed integration
+The current kit uses the [successful main push](https://github.com/dcc-mcp/dcc-assistant/actions/runs/51216754418)
+at `a2e8340c957df5700e5bf29a17ae6cdba9dd6208`. This is a reviewed integration
 build. The archive has 112 members. Another build used the same version
 and a different hash. `--fetch` uses an authenticated GitHub CLI to check
 the source and download this exact artifact. Local Vite chunk names and
 contents can differ across platforms. Preserve a verified copy of the ZIP
 for use after CI artifact expiry. Supply it via `--archive` with matching
 local clones for an offline build. The archive
-SHA-256 is `afc980dd44fa295091cb3eee6cfcbaf0ad87d5cf807bc92252e3597e9d5e59d8`.
+SHA-256 is `a2ac5e8b8977a4d7b725f7b0d23a842dea64330e5878e9e6d2276ee7c07ee3b1`.
 The 0.1.3, 0.1.4 and 0.1.5 locks remain available for earlier integrations.
 
 ```powershell
