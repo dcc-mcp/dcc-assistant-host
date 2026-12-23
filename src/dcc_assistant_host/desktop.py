@@ -781,6 +781,13 @@ class DesktopSession:
         if self._handoff_version == 1:
             selection["handoffVersion"] = 1
         snapshot = self._post("getSnapshot", selection)
+        if (
+            not isinstance(snapshot, dict)
+            or not isinstance(snapshot.get("agent"), dict)
+            or not _nonblank(snapshot["agent"].get("id"))
+        ):
+            self._clear_authorization(notify=False)
+            raise RuntimeError("Desktop did not identify the Assistant agent")
         runs = snapshot["runs"]
         latest = runs[-1] if runs else None
         status = latest["status"] if latest else None

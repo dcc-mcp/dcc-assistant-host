@@ -80,6 +80,15 @@ class TestRunInput(unittest.TestCase):
     def read(self):
         return self.host.call({"type": "read"})
 
+    def test_missing_agent_invalidates_an_already_advertised_input(self):
+        self.assertTrue(self.read()["canSubmitInput"])
+        with patch.object(self.host, "_post", return_value={"agent": None}):
+            with self.assertRaisesRegex(RuntimeError, "identify"):
+                self.read()
+        with self.assertRaisesRegex(RuntimeError, "disconnected"):
+            self.host.call(intent())
+        self.assertNotIn("postRunInput", [action for action, _ in self.calls])
+
     def bridge(self):
         bridge = WebBridge(
             Mock(is_loading=False, current_url=""),
