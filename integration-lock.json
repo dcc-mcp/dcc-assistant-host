@@ -74,7 +74,7 @@
       "packages": {
         "unreal-assistant": {
           "repo": "dcc-mcp/unreal-assistant",
-          "revision": "436bbe8c3a9275264634044414f1d3c3cdf2cf13"
+          "revision": "a8c62dbceaf1b537a0eb77608149bc370c288e28"
         },
         "maya-assistant": {
           "repo": "dcc-mcp/maya-assistant",

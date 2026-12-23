@@ -223,6 +223,29 @@ class DictationSessionTests(unittest.TestCase):
                 self.host.call(self.intent("read", recordingId=RECORDING))
             post.assert_not_called()
 
+    def test_missing_agent_cancels_dictation_before_dropping_the_grant(self):
+        self.connect()
+        self.host._dictation_recording = RECORDING
+        self.host._dictation_session = SESSION
+        cancelled = []
+
+        def post(operation, payload, timeout=10):
+            if operation == "getSnapshot":
+                return {**snapshot(), "agent": None}
+            self.assertEqual(operation, "dictation")
+            self.assertIsNotNone(self.host._grant)
+            cancelled.append(payload)
+            return {}
+
+        with patch.object(self.host, "_post", side_effect=post):
+            with self.assertRaisesRegex(RuntimeError, "identify"):
+                self.host.call({"type": "read"})
+        self.assertEqual(
+            cancelled, [{"sessionId": SESSION, "recordingId": RECORDING, "action": "cancel"}]
+        )
+        self.assertIsNone(self.host._grant)
+        self.assertIsNone(self.host._dictation_recording)
+
     def test_disconnect_releases_recording_before_revoke(self):
         self.connect()
         self.host._dictation_recording = RECORDING
