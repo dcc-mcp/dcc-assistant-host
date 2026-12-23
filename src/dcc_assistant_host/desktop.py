@@ -292,11 +292,32 @@ def _selected_ids(values, available, limit):
     return list(values)
 
 
+def _model_selection(value):
+    """Project only bounded model IDs. Provider configuration never reaches the panel."""
+    if not isinstance(value, dict):
+        return None
+    choices = value.get("models")
+    if not isinstance(choices, list) or not 1 <= len(choices) <= 128:
+        return None
+    if any(
+        not isinstance(item, str)
+        or not re.fullmatch(r"[A-Za-z0-9._/+\[\]:-]{1,160}", item)
+        or "://" in item
+        for item in choices
+    ):
+        return None
+    current = value.get("current")
+    if len(set(choices)) != len(choices) or (current != "@default" and current not in choices):
+        return None
+    return {"current": current, "models": list(choices)}
+
+
 class _TurnOptions:
     """Keep IDs and byte limits from one idle snapshot, independent of the mutable view."""
 
     def __init__(self, composer, references, workspace=None):
         self.references = references
+        self.model_selection = None
         self.workspace = workspace
         self.skills = {item["id"] for item in composer["skills"]}
         self.inspections = {
@@ -829,6 +850,9 @@ class DesktopSession:
             view["reconnected"] = True
             view["previousSessionId"] = notice["previousSessionId"]
         if isinstance(snapshot.get("composer"), dict):
+            model = _model_selection(snapshot.get("modelSelection")) if current else None
+            if model:
+                view["modelSelection"] = model
             view["composer"] = _composer(
                 snapshot["composer"],
                 self._instance,
@@ -839,6 +863,8 @@ class DesktopSession:
                 self._options = _TurnOptions(
                     view["composer"], sessions - {selected}, self._workspace
                 )
+                if model:
+                    self._options.model_selection = (model["current"], tuple(model["models"]))
         if active and current:
             run_key = latest["runKey"]
             self._active_run = {
@@ -1083,7 +1109,20 @@ class DesktopSession:
         if port != self._port:
             self._reset_connection(port)
             raise RuntimeError("The Assistant connection changed")
-        response = self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
+        if action == "start":
+            self._dictation_recording = recording
+            self._dictation_session = session_id
+        try:
+            response = self._post("dictation", payload, timeout=_WRITE_TIMEOUT)
+        except _DesktopRejected:
+            if action == "start":
+                self._dictation_recording = None
+                self._dictation_session = None
+            raise
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            if action == "start":
+                self._cancel_dictation()
+            raise
         projected = _dictation(response, (self._instance["instanceId"], session_id), recording)
         if projected is None:
             # The broker may still have a live recording. Keep the binding so a
@@ -1118,6 +1157,25 @@ class DesktopSession:
                 raise run_input.Rejected(error.status) from None
             raise
         return run_input.receipt(reply, payload["runKey"])
+
+    def _select_model(self, intent):
+        if set(intent) != {"type", "sessionId", "modelId", "expectedModelId"}:
+            raise ValueError("Unexpected model selection fields")
+        if not self._session_id or intent["sessionId"] != self._session_id:
+            raise RuntimeError("The selected Assistant conversation changed")
+        menu = self._options.model_selection if self._options is not None else None
+        if not menu or self._active_run or self._dictation_recording is not None:
+            raise RuntimeError("Model selection is unavailable")
+        current, models = menu
+        model = intent["modelId"]
+        if current != intent["expectedModelId"] or (model != "@default" and model not in models):
+            raise ValueError("The selected model is no longer available")
+        # A lost reply requires a new snapshot, never an automatic repeat.
+        self._options = None
+        self._post(
+            "selectModel",
+            {"sessionId": self._session_id, "modelId": model, "expectedModelId": current},
+        )
 
     def _send(self, intent):
         text = intent.get("text")
@@ -1239,12 +1297,16 @@ class DesktopSession:
             raise RuntimeError("The Assistant is disconnected")
         if action == "postRunInput":
             return self._post_run_input(intent)
+        if action == "selectModel":
+            return self._select_model(intent)
         if action in ("send", "cancel", "chooseWorkspace", "clearWorkspace") and (
             not self._session_id or intent.get("sessionId") != self._session_id
         ):
             raise RuntimeError("The selected Assistant conversation changed")
         if action == "send":
             result = self._send(intent)
+            if self._options is not None:
+                self._options.model_selection = None
             self._active_run = None
             self._refresh_run = None
             return result

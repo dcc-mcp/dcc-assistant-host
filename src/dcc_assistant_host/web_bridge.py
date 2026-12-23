@@ -18,6 +18,7 @@ _FIELDS = {
     "progress": ("sessionId", "runKey"),
     "dictation": ("action", "sessionId", "recordingId"),
     "chooseWorkspace": ("sessionId",),
+    "selectModel": ("sessionId", "modelId", "expectedModelId"),
     "clearWorkspace": ("sessionId", "workspaceId"),
     "openSession": ("sessionId",),
     "createSession": ("agentId",),
@@ -154,6 +155,8 @@ _BOOTSTRAP = r"""
       progressAttempts: true,
       chooseWorkspace,
       clearWorkspace,
+      selectModel: (sessionId, modelId, expectedModelId) =>
+        invoke({type: 'selectModel', sessionId, modelId, expectedModelId}),
       dictation,
       postRunInput: request => invoke({type: 'postRunInput', request}),
       dispatch: intent => {

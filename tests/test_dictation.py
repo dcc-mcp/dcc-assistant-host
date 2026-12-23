@@ -352,6 +352,42 @@ class DictationSessionTests(unittest.TestCase):
                 self.host.call(self.intent("start", language="zh-CN"))
         self.assertEqual(self.host._dictation_session, SESSION)
 
+    def test_start_transport_failure_cancels_the_bound_recording(self):
+        self.connect()
+        calls = []
+
+        def post(operation, payload, timeout=10):
+            calls.append((operation, payload))
+            if payload.get("action") == "start":
+                raise TimeoutError("start timed out")
+            return {}
+
+        with patch.object(self.host, "_post", side_effect=post):
+            with self.assertRaises(TimeoutError):
+                self.host.call(self.intent("start", language="zh-CN"))
+        self.assertEqual(
+            [(operation, payload["action"]) for operation, payload in calls],
+            [("dictation", "start"), ("dictation", "cancel")],
+        )
+        self.assertEqual(calls[1][1]["recordingId"], RECORDING)
+        self.assertEqual(calls[1][1]["sessionId"], SESSION)
+        self.assertIsNone(self.host._dictation_recording)
+
+    def test_start_rejection_clears_the_bound_recording(self):
+        self.connect()
+        calls = []
+
+        def post(operation, payload, timeout=10):
+            calls.append((operation, payload))
+            raise desktop._DesktopRejected(409)
+
+        with patch.object(self.host, "_post", side_effect=post):
+            with self.assertRaises(desktop._DesktopRejected):
+                self.host.call(self.intent("start", language="zh-CN"))
+        self.assertEqual([payload["action"] for _, payload in calls], ["start"])
+        self.assertIsNone(self.host._dictation_recording)
+        self.assertIsNone(self.host._dictation_session)
+
     def test_cancel_transport_failure_still_revokes_on_close(self):
         self.connect()
         self.host._dictation_recording = RECORDING
