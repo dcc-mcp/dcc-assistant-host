@@ -1,6 +1,7 @@
 """The only frontend this host may load is a reviewed build from dcc-mcp/dcc-assistant."""
 
 import hashlib
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -49,6 +50,25 @@ class NotReady(RuntimeError):
     pass
 
 
+class _Styles(HTMLParser):
+    """Keep the reviewed entry's stylesheet order. Never copy its executable markup."""
+
+    def __init__(self):
+        super().__init__()
+        self.files = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag != "link" or values.get("rel") != "stylesheet":
+            return
+        name = values.get("href") or ""
+        if name.startswith("./"):
+            name = name[2:]
+        if not (name.startswith("assets/") and name.endswith(".css") and name in _ASSETS):
+            raise NotReady("Only pinned stylesheet assets are supported")
+        self.files.append(name)
+
+
 def _verify_assets(root):
     seen = set()
     for item in root.rglob("*"):
@@ -85,3 +105,15 @@ def packaged_entry() -> Path:
     except (OSError, UnicodeError):
         pass
     raise NotReady("The pinned web bundle is missing from this installation. Reinstall the wheel.")
+
+
+def packaged_assets():
+    """Return a fresh pinned manifest for renderers that recheck every asset at mount."""
+    entry = packaged_entry()
+    data = entry.read_bytes()
+    if "host.js" not in _ASSETS or hashlib.sha256(data).hexdigest() != _ASSETS["index.html"]:
+        raise NotReady("The reviewed host entry could not be verified")
+    styles = _Styles()
+    styles.feed(data.decode("utf-8"))
+    styles.close()
+    return entry.parent, dict(_ASSETS), tuple(styles.files)

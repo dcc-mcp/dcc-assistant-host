@@ -202,7 +202,8 @@ class WebBridge:
         self._view.bind_call("assistant.ready", self.ready)
         self._view.bind_call("assistant.submit", self.submit)
         self._view.bind_call("assistant.collect", self.collect)
-        self._view.loadStarted.connect(self._reset)
+        view = self._view
+        view.loadStarted.connect(lambda: self._reset() if view is self._view else None)
         self.bootstrap()
 
     @property
@@ -233,12 +234,32 @@ class WebBridge:
 
     def _reset(self):
         with self._lock:
-            self._ready = False
-            self._nonce = secrets.token_hex(32)
-            for request in self._requests.values():
-                request.cancel()
-            self._requests.clear()
-            self._leases.clear()
+            self._discard_document()
+
+    def _discard_document(self):
+        self._ready = False
+        self._nonce = secrets.token_hex(32)
+        for request in self._requests.values():
+            request.cancel()
+        self._requests.clear()
+        self._leases.clear()
+
+    def replace_document(self, view, url):
+        """Rotate document authority while retaining the host-owned transport and worker.
+
+        Only the native owner can call this method. Complete outstanding writes before
+        moving. Reads may be refreshed by the replacement document after its handshake.
+        """
+        if view is None or not isinstance(url, str) or not url:
+            raise ValueError("A replacement view and its exact entry URL are required")
+        with self._lock:
+            if self._closed or not self._same_registration():
+                raise RuntimeError("The current host registration is unavailable")
+            if any(not read_only for _, read_only in self._leases.values()):
+                raise RuntimeError("Finish pending Assistant actions before changing views")
+            self._discard_document()
+            self._view = view
+            self._url = url
 
     def _same_registration(self):
         context = self._read_context()
