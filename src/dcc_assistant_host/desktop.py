@@ -216,6 +216,33 @@ def _choices(rows, limit, project, local):
     return [item for item in items if counts[item["id"]] == 1]
 
 
+def _dcc_skills(rows, choices):
+    """Project installation state without turning inventory into permission."""
+    if not isinstance(rows, list) or len(rows) > 1024:
+        return None, set()
+    catalog = {}
+    blocked = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("id")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", name):
+            if _nonblank(name):
+                blocked.add(name)
+            continue
+        state = row.get("status")
+        if name in catalog or state not in ("loaded", "discovered"):
+            state = "unavailable"
+        catalog[name] = {
+            "id": name,
+            "status": state,
+            "selectable": state != "unavailable"
+            and row.get("selectable") is True
+            and name in choices,
+        }
+    return list(catalog.values()), blocked
+
+
 def _composer(raw, local, session, handoff_version):
     """Copy only fields from the portable composer contract to the web view."""
 
@@ -237,11 +264,26 @@ def _composer(raw, local, session, handoff_version):
             if isinstance(skill.get("detail"), str):
                 item["detail"] = skill["detail"]
             skills.setdefault(key, item)
+    raw_inventory = raw.get("dccSkills")
+    inventory = []
+    if raw_inventory is not None:
+        inventory, blocked = _dcc_skills(raw_inventory, skills)
+        if inventory is None:
+            skills.clear()
+            inventory = []
+        else:
+            for key in blocked:
+                skills.pop(key, None)
+            for row in inventory:
+                if not row["selectable"]:
+                    skills.pop(row["id"], None)
     result = {
         "attachmentBytes": limit("attachmentBytes", _MAX_TEXT),
         "imageBytes": limit("imageBytes", _MAX_IMAGE),
         "skills": list(skills.values()),
     }
+    if inventory:
+        result["dccSkills"] = inventory
     if handoff_version != 1:
         return result
     if isinstance(raw.get("targets"), list):
