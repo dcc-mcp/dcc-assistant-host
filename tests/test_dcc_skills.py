@@ -60,3 +60,44 @@ class TestDccSkills(unittest.TestCase):
         self.assertEqual(result["skills"], [{"id": "blender-scene", "label": "Scene"}])
         self.assertNotIn("dccSkills", project(None))
         self.assertEqual(len(project(None)["skills"]), 2)
+        absent = desktop._composer(
+            {"skills": [{"id": "blender-scene", "label": "Scene"}]}, {}, None, None
+        )
+        self.assertNotIn("dccSkills", absent)
+        self.assertEqual([item["id"] for item in absent["skills"]], ["blender-scene"])
+
+    def test_invalid_or_oversized_inventory_fails_closed(self):
+        for invalid in ("invalid", {"id": "blender-scene"}, 123):
+            result = project(invalid)
+            self.assertEqual(result["skills"], [])
+            self.assertNotIn("dccSkills", result)
+            options = desktop._TurnOptions(result, set())
+            with self.assertRaises(ValueError):
+                options.select(
+                    {"referenceSessionIds": [], "skillIds": ["blender-scene"], "attachments": []}
+                )
+        oversized = [{"id": "blender-scene", "status": "unavailable", "selectable": False}] + [
+            {"id": "skill-{0}".format(index), "status": "discovered", "selectable": False}
+            for index in range(1024)
+        ]
+        result = project(oversized)
+        self.assertEqual(result["skills"], [])
+        self.assertNotIn("dccSkills", result)
+
+    def test_invalid_inventory_id_removes_matching_legacy_skill(self):
+        raw = {
+            "skills": [
+                {"id": "blender-scene", "label": "Scene"},
+                {"id": "../other", "label": "Other"},
+            ],
+            "dccSkills": [
+                {"id": "blender-scene", "status": "loaded", "selectable": True},
+                {"id": "../other", "status": "unavailable", "selectable": False},
+            ],
+        }
+        result = desktop._composer(raw, {}, None, None)
+        self.assertEqual([item["id"] for item in result["skills"]], ["blender-scene"])
+        self.assertEqual([row["id"] for row in result["dccSkills"]], ["blender-scene"])
+        options = desktop._TurnOptions(result, set())
+        with self.assertRaises(ValueError):
+            options.select({"referenceSessionIds": [], "skillIds": ["../other"], "attachments": []})
