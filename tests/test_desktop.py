@@ -215,6 +215,240 @@ class TestDesktop(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.call({"type": "send", "sessionId": "one", "text": "Read again"})
 
+    def test_pending_activity_projects_only_public_tool_metadata(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 4
+        host._active_run = {"sessionId": "one", "runKey": "run", "status": "running"}
+        page = {
+            "sessionId": "one",
+            "after": 3,
+            "events": [
+                {
+                    "seq": 1,
+                    "type": "prompt.tool.started",
+                    "data": {
+                        "runKey": "run",
+                        "attempt": 4,
+                        "toolId": "private-tool-call",
+                        "toolTransport": "mcp",
+                        "kind": "cua",
+                        "status": "running",
+                        "arguments": {"credential": "private-secret"},
+                        "path": "C:/private/path",
+                        "model": "private-model-text",
+                        "toolName": "private-tool-name",
+                    },
+                },
+                {
+                    "seq": 2,
+                    "type": "prompt.tool.updated",
+                    "data": {
+                        "runKey": "run",
+                        "attempt": 4,
+                        "toolId": "private-tool-call",
+                        "toolTransport": "mcp",
+                        "kind": "mcp",
+                        "status": "running",
+                        "result": "private-result",
+                    },
+                },
+                {
+                    "seq": 3,
+                    "type": "dcc.mcp.tool",
+                    "data": {
+                        "runKey": "run",
+                        "attempt": 4,
+                        "tool": "private-dcc-tool-name",
+                        "success": False,
+                        "responseRequestIdSha256": "a" * 64,
+                        "arguments": {"token": "private-token"},
+                    },
+                },
+            ],
+        }
+        with patch.object(host, "_post", return_value=page):
+            pending = host._pending_turn("run", [{"role": "user", "content": "ask", "id": "m"}])
+
+        self.assertEqual(pending["phase"], "executing")
+        self.assertEqual(len(pending["publicDetails"]), 2)
+        self.assertEqual(pending["publicDetails"][0]["protocol"], "mcp")
+        self.assertEqual(pending["publicDetails"][0]["kind"], "tool")
+        self.assertEqual(pending["publicDetails"][0]["status"], "running")
+        self.assertEqual(pending["publicDetails"][0]["attempt"], 4)
+        self.assertEqual(pending["publicDetails"][1]["status"], "failed")
+        for detail in pending["publicDetails"]:
+            self.assertEqual(
+                set(detail), {"kind", "status", "name", "protocol", "callId", "attempt"}
+            )
+            self.assertEqual(len(detail["callId"]), 64)
+            self.assertNotIn("private", detail["callId"])
+        self.assertNotIn("private", repr(pending))
+        self.assertNotIn("credential", repr(pending))
+        self.assertNotIn("path", repr(pending))
+        self.assertNotIn("model", repr(pending))
+
+    def test_pending_activity_ignores_other_runs_and_stale_attempts(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run-current"
+        host._run_attempt = 2
+        host._active_run = {
+            "sessionId": "one",
+            "runKey": "run-current",
+            "status": "running",
+        }
+        page = {
+            "sessionId": "one",
+            "after": 3,
+            "events": [
+                {
+                    "seq": 1,
+                    "type": "prompt.tool.started",
+                    "data": {
+                        "runKey": "run-old",
+                        "attempt": 2,
+                        "toolId": "old-call",
+                        "toolTransport": "mcp",
+                        "kind": "mcp",
+                        "status": "running",
+                    },
+                },
+                {
+                    "seq": 2,
+                    "type": "prompt.tool.started",
+                    "data": {
+                        "runKey": "run-current",
+                        "attempt": 1,
+                        "toolId": "stale-call",
+                        "toolTransport": "mcp",
+                        "kind": "cua",
+                        "status": "running",
+                    },
+                },
+                {
+                    "seq": 3,
+                    "type": "prompt.tool.started",
+                    "data": {
+                        "runKey": "run-current",
+                        "attempt": 2,
+                        "toolId": "current-call",
+                        "toolTransport": "mcp",
+                        "kind": "cua",
+                        "status": "running",
+                    },
+                },
+            ],
+        }
+        with patch.object(host, "_post", return_value=page):
+            pending = host._pending_turn("run-current", [])
+
+        self.assertEqual(pending["phase"], "executing")
+        self.assertEqual(len(pending["publicDetails"]), 1)
+        self.assertEqual(pending["publicDetails"][0]["protocol"], "cua")
+        self.assertNotIn("old-call", repr(pending))
+        self.assertNotIn("stale-call", repr(pending))
+
+    def test_pending_activity_waits_for_approval_and_clears_on_terminal_event(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 1
+        host._active_run = {"sessionId": "one", "runKey": "run", "status": "running"}
+        pages = [
+            {
+                "sessionId": "one",
+                "after": 2,
+                "events": [
+                    {
+                        "seq": 1,
+                        "type": "prompt.tool.started",
+                        "data": {
+                            "runKey": "run",
+                            "attempt": 1,
+                            "toolId": "call-a",
+                            "toolTransport": "mcp",
+                            "kind": "cua",
+                            "status": "running",
+                        },
+                    },
+                    {
+                        "seq": 2,
+                        "type": "prompt.approval.requested",
+                        "data": {
+                            "runKey": "run",
+                            "attempt": 1,
+                            "approvalId": "approval-a",
+                            "title": "private approval title",
+                            "options": ["private option"],
+                        },
+                    },
+                ],
+            },
+            {
+                "sessionId": "one",
+                "after": 4,
+                "events": [
+                    {
+                        "seq": 3,
+                        "type": "prompt.approval.resolved",
+                        "data": {"runKey": "run", "attempt": 1, "approvalId": "approval-a"},
+                    },
+                    {
+                        "seq": 4,
+                        "type": "prompt.tool.started",
+                        "data": {
+                            "runKey": "run",
+                            "attempt": 1,
+                            "toolId": "call-b",
+                            "toolTransport": "mcp",
+                            "kind": "mcp",
+                            "status": "running",
+                        },
+                    },
+                ],
+            },
+            {
+                "sessionId": "one",
+                "after": 5,
+                "events": [
+                    {
+                        "seq": 5,
+                        "type": "prompt.tool.failed",
+                        "data": {"runKey": "run", "attempt": 1, "toolId": "call-b"},
+                    }
+                ],
+            },
+        ]
+        with patch.object(host, "_post", side_effect=pages):
+            waiting = host._pending_turn("run", [])
+            running = host._pending_turn("run", [])
+            cleared = host._pending_turn("run", [])
+
+        self.assertEqual(waiting["phase"], "waiting")
+        self.assertNotIn("publicDetails", waiting)
+        self.assertEqual(running["phase"], "executing")
+        self.assertEqual(running["publicDetails"][0]["protocol"], "mcp")
+        self.assertNotIn("phase", cleared)
+        self.assertNotIn("publicDetails", cleared)
+
+    def test_pending_activity_tolerates_missing_or_malformed_event_pages(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 1
+        host._active_run = {"sessionId": "one", "runKey": "run", "status": "running"}
+        page = {"sessionId": "one", "after": 3, "events": [None, {"type": "unknown"}, {"data": []}]}
+        with patch.object(host, "_post", return_value=page):
+            pending = host._pending_turn("run", [])
+        self.assertEqual(pending["key"], "run")
+        self.assertNotIn("publicDetails", pending)
+
     def test_progress_uses_idle_cursor_and_only_returns_changed_bound_text(self):
         identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
         host = DesktopSession(identity, "maya")

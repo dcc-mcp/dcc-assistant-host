@@ -40,6 +40,18 @@ _DICTATION_TEXT_LIMIT = 8192
 _DICTATION_ERROR_LIMIT = 64
 _ACTIVE_STATUSES = frozenset({"queued", "running", "retry_wait", "cancel_requested"})
 _TERMINAL_EVENTS = frozenset({"prompt.completed", "prompt.failed", "prompt.cancelled"})
+_ACTIVITY_TOOL_EVENTS = frozenset(
+    {
+        "prompt.tool.started",
+        "prompt.tool.updated",
+        "prompt.tool.completed",
+        "prompt.tool.failed",
+        "prompt.tool.cancelled",
+    }
+)
+_ACTIVITY_APPROVAL_EVENTS = frozenset({"prompt.approval.requested", "prompt.approval.resolved"})
+_ACTIVITY_LIMIT = 32
+_ACTIVITY_ID_LIMIT = 1024
 _RECONNECT_INTERVAL = 2.0
 _SERVICE = Path(__file__).resolve().parent / "_native" / "dcc-buddy-service.exe"
 _service_lock = threading.Lock()
@@ -594,6 +606,7 @@ class DesktopSession:
         if instance_id is None:
             raise ValueError("Expected a complete, nonzero instance UUID")
         self._instance = {"dccType": dcc_type, "instanceId": instance_id, "pid": os.getpid()}
+        self._activity_namespace = uuid4().hex
         self._reset_connection(None)
 
     def _post(self, operation, payload, timeout=10):
@@ -691,6 +704,7 @@ class DesktopSession:
             self._refresh_run = None
             self._cursor_trusted = False
             self._session_current = False
+            self._reset_activity()
 
     def _refresh_endpoint(self, *, allow_reconnect):
         """Resolve the current broker generation without reusing stale grants."""
@@ -736,6 +750,7 @@ class DesktopSession:
         self._refresh_run = None
         self._cursor_trusted = False
         self._session_current = False
+        self._reset_activity()
         self._workspace = None
         self._dictation = None
         self._dictation_recording = None
@@ -757,6 +772,7 @@ class DesktopSession:
             return
         self._run_key = run_key
         self._run_attempt = attempt
+        self._reset_activity()
         self._event_cursor = self._idle_cursors.get(self._session_id, -1)
         self._cursor_trusted = self._session_id in self._idle_cursors
         parked = self._partial_replies.pop(self._session_id, None)
@@ -767,6 +783,167 @@ class DesktopSession:
             self._cursor_trusted = False
         else:
             self._partial_reply = ""
+
+    def _reset_activity(self):
+        self._activity_calls = {}
+        self._activity_approvals = set()
+        self._activity_stopped = False
+
+    def _stop_activity(self):
+        self._activity_calls.clear()
+        self._activity_approvals.clear()
+        self._activity_stopped = True
+
+    def _activity_token(self, run_key, attempt, field, value):
+        if not isinstance(value, str) or not value.strip() or len(value) > _ACTIVITY_ID_LIMIT:
+            return None
+        material = "\x00".join(
+            (
+                self._activity_namespace,
+                run_key,
+                "" if attempt is None else str(attempt),
+                field,
+                value,
+            )
+        ).encode("utf-8")
+        return hashlib.sha256(material).hexdigest()
+
+    @staticmethod
+    def _activity_kind(data):
+        transport = data.get("toolTransport")
+        kind = data.get("kind")
+        if transport == "mcp" and kind in ("mcp", "cua"):
+            return kind
+        if transport == "native" and kind == "webSearch":
+            return "searching"
+        if transport == "native" and kind in ("fileChange", "commandExecution"):
+            return "executing"
+        return "executing"
+
+    def _consume_activity_tool(self, event, data):
+        identifier = data.get("toolId")
+        if (
+            not isinstance(identifier, str)
+            or not identifier.strip()
+            or len(identifier) > _ACTIVITY_ID_LIMIT
+        ):
+            self._stop_activity()
+            return
+        key = ("prompt", identifier)
+        if event not in ("prompt.tool.started", "prompt.tool.updated"):
+            self._activity_calls.pop(key, None)
+            return
+        status = data.get("status")
+        if (
+            status != "running"
+            or data.get("endedAt") is not None
+            or data.get("ended_at") is not None
+        ):
+            self._activity_calls.pop(key, None)
+            return
+        if self._activity_approvals or self._activity_stopped:
+            return
+        current = self._activity_calls.get(key)
+        if event == "prompt.tool.updated":
+            if current is None or (data.get("toolTransport") is None and data.get("kind") is None):
+                return
+            kind = self._activity_kind(data)
+            if data.get("toolTransport") is None and data.get("kind") is None:
+                kind = current["kind"]
+        else:
+            kind = self._activity_kind(data)
+        if current is None and len(self._activity_calls) >= _ACTIVITY_LIMIT:
+            self._stop_activity()
+            return
+        token = (
+            current["token"]
+            if current is not None
+            else self._activity_token(self._run_key, self._run_attempt, "toolId", identifier)
+        )
+        if token is None:
+            self._stop_activity()
+            return
+        self._activity_calls[key] = {"kind": kind, "status": "running", "token": token}
+
+    def _consume_activity_approval(self, event, data):
+        if self._activity_stopped:
+            return
+        identifier = data.get("approvalId")
+        if event == "prompt.approval.requested":
+            self._activity_calls.clear()
+            if (
+                not isinstance(identifier, str)
+                or not identifier.strip()
+                or len(identifier) > _ACTIVITY_ID_LIMIT
+                or len(self._activity_approvals) >= _ACTIVITY_LIMIT
+            ):
+                self._stop_activity()
+                return
+            self._activity_approvals.add(identifier)
+            return
+        if isinstance(identifier, str) and identifier.strip():
+            self._activity_approvals.discard(identifier)
+
+    def _consume_activity_dcc_tool(self, data, seq):
+        if self._activity_stopped or self._activity_approvals:
+            return
+        identifier = None
+        field = None
+        for candidate, candidate_field in (
+            (data.get("responseRequestIdSha256"), "responseRequestIdSha256"),
+            (data.get("requestId"), "requestId"),
+            (data.get("request_id"), "request_id"),
+            (data.get("tool"), "tool"),
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                identifier, field = candidate, candidate_field
+                break
+        if identifier is None and type(seq) is int:
+            identifier, field = str(seq), "seq"
+        token = self._activity_token(self._run_key, self._run_attempt, field, identifier)
+        if token is None:
+            return
+        if (
+            token not in {call["token"] for call in self._activity_calls.values()}
+            and len(self._activity_calls) >= _ACTIVITY_LIMIT
+        ):
+            self._stop_activity()
+            return
+        success = data.get("success")
+        status = data.get("status")
+        if type(success) is bool:
+            status = "completed" if success else "failed"
+        elif status not in ("running", "completed", "failed", "cancelled"):
+            return
+        key = ("dcc", token)
+        self._activity_calls[key] = {
+            "kind": "mcp",
+            "status": status,
+            "token": token,
+        }
+
+    def _activity_view(self):
+        if self._activity_stopped or self._activity_approvals:
+            if self._activity_approvals:
+                return {"phase": "waiting"}
+            return {}
+        if not self._activity_calls:
+            return {}
+        kinds = [call["kind"] for call in self._activity_calls.values()]
+        view = {"phase": "searching" if "searching" in kinds else "executing"}
+        view["publicDetails"] = [
+            {
+                "kind": "tool",
+                "status": call["status"],
+                "name": call["kind"].upper(),
+                "protocol": call["kind"],
+                "callId": call["token"],
+                **({"attempt": self._run_attempt} if self._run_attempt is not None else {}),
+            }
+            for call in self._activity_calls.values()
+            if call["kind"] in ("mcp", "cua")
+        ]
+        return view
 
     def _consume_events(self, run_key, session_id, *, incremental=False):
         cursor = self._event_cursor
@@ -830,8 +1007,16 @@ class DesktopSession:
             elif kind == "prompt.cancel_requested" and self._active_run:
                 if self._active_run["status"] != "cancel_requested":
                     refresh = True
+                self._stop_activity()
             elif kind in _TERMINAL_EVENTS:
+                self._stop_activity()
                 refresh = True
+            elif kind in _ACTIVITY_TOOL_EVENTS:
+                self._consume_activity_tool(kind, data)
+            elif kind in _ACTIVITY_APPROVAL_EVENTS:
+                self._consume_activity_approval(kind, data)
+            elif kind == "dcc.mcp.tool":
+                self._consume_activity_dcc_tool(data, seq)
         if refresh:
             return False, True
         for delta in accepted:
@@ -965,12 +1150,14 @@ class DesktopSession:
                 **({"attempt": self._run_attempt} if self._run_attempt is not None else {}),
             }
         user = next((message for message in reversed(messages) if message["role"] == "user"), {})
-        return {
+        pending = {
             "key": run_key,
             "text": self._partial_reply,
             "input": user.get("content", ""),
             "userMessageId": user.get("id"),
         }
+        pending.update(self._activity_view())
+        return pending
 
     def _progress(self, intent):
         if set(intent) not in (
