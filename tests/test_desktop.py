@@ -569,6 +569,39 @@ class TestDesktop(unittest.TestCase):
         self.assertTrue(refresh)
         self.assertTrue(host._activity_stopped)
 
+    def test_non_string_event_type_is_skipped_without_failing(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 1
+        host._active_run = {"sessionId": "one", "runKey": "run", "status": "running"}
+        pages = [
+            {
+                "sessionId": "one",
+                "after": 2,
+                "events": [
+                    {"seq": 1, "type": ["bad"], "data": {"runKey": "run", "attempt": 1}},
+                    {"seq": 2, "type": {"bad": True}, "data": {"runKey": "run", "attempt": 1}},
+                ],
+            },
+            {
+                "sessionId": "one",
+                "after": 3,
+                "events": [
+                    {"seq": 3, "type": "prompt.completed", "data": {"runKey": "run", "attempt": 1}},
+                ],
+            },
+        ]
+        with patch.object(host, "_post", side_effect=pages):
+            changed, refresh = host._consume_events("run", "one")
+            self.assertFalse(changed)
+            self.assertFalse(refresh)
+            self.assertEqual(host._event_cursor, 2)
+            changed, refresh = host._consume_events("run", "one")
+            self.assertFalse(changed)
+            self.assertTrue(refresh)
+
     def test_approval_replay_at_limit_preserves_waiting_state(self):
         host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
         host._run_key = "run"

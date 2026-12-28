@@ -1019,6 +1019,8 @@ class DesktopSession:
                     continue
                 if generation > self._run_attempt:
                     return False, True
+            if not isinstance(kind, str):
+                continue
             if kind == "prompt.delta":
                 delta = data.get("delta")
                 if not isinstance(delta, str):
