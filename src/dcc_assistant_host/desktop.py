@@ -816,15 +816,18 @@ class DesktopSession:
     def _activity_token(self, run_key, attempt, field, value):
         if not isinstance(value, str) or not value.strip() or len(value) > _ACTIVITY_ID_LIMIT:
             return None
-        material = "\x00".join(
-            (
-                self._activity_namespace,
-                run_key,
-                "" if attempt is None else str(attempt),
-                field,
-                value,
-            )
-        ).encode("utf-8", "surrogatepass")
+        try:
+            material = "\x00".join(
+                (
+                    self._activity_namespace,
+                    run_key,
+                    "" if attempt is None else str(attempt),
+                    field,
+                    value,
+                )
+            ).encode("utf-8")
+        except UnicodeEncodeError:
+            return None
         return hashlib.sha256(material).hexdigest()
 
     @staticmethod
@@ -894,7 +897,10 @@ class DesktopSession:
                 not isinstance(identifier, str)
                 or not identifier.strip()
                 or len(identifier) > _ACTIVITY_ID_LIMIT
-                or len(self._activity_approvals) >= _ACTIVITY_LIMIT
+                or (
+                    identifier not in self._activity_approvals
+                    and len(self._activity_approvals) >= _ACTIVITY_LIMIT
+                )
             ):
                 self._stop_activity()
                 return

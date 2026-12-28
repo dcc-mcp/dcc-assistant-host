@@ -527,10 +527,70 @@ class TestDesktop(unittest.TestCase):
         self.assertEqual(pending["key"], "run")
         self.assertNotIn("publicDetails", pending)
 
-    def test_activity_token_handles_unpaired_unicode_identifiers(self):
+    def test_activity_token_rejects_unencodable_identifiers(self):
         host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
-        token = host._activity_token("run\ud800", 1, "toolId", "call\udcff")
-        self.assertRegex(token, r"^[0-9a-f]{64}$")
+        self.assertIsNone(host._activity_token("run\ud800", 1, "toolId", "call-a"))
+        self.assertIsNone(host._activity_token("run", 1, "toolId", "call\udcff"))
+
+    def test_unencodable_tool_id_does_not_block_following_events(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 1
+        host._active_run = {"sessionId": "one", "runKey": "run", "status": "running"}
+        page = {
+            "sessionId": "one",
+            "after": 2,
+            "events": [
+                {
+                    "seq": 1,
+                    "type": "prompt.tool.started",
+                    "data": {
+                        "runKey": "run",
+                        "attempt": 1,
+                        "toolId": "\ud800",
+                        "toolTransport": "mcp",
+                        "kind": "mcp",
+                        "status": "running",
+                    },
+                },
+                {
+                    "seq": 2,
+                    "type": "prompt.completed",
+                    "data": {"runKey": "run", "attempt": 1},
+                },
+            ],
+        }
+        with patch.object(host, "_post", return_value=page):
+            changed, refresh = host._consume_events("run", "one")
+
+        self.assertFalse(changed)
+        self.assertTrue(refresh)
+        self.assertTrue(host._activity_stopped)
+
+    def test_approval_replay_at_limit_preserves_waiting_state(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._run_key = "run"
+        host._run_attempt = 1
+        for index in range(desktop._ACTIVITY_LIMIT):
+            host._consume_activity_approval(
+                "prompt.approval.requested", {"approvalId": f"approval-{index}"}
+            )
+
+        self.assertEqual(len(host._activity_approvals), desktop._ACTIVITY_LIMIT)
+        self.assertEqual(host._activity_view(), {"phase": "waiting"})
+
+        # Replaying an existing approval identifier at capacity must keep tracking active.
+        host._consume_activity_approval("prompt.approval.requested", {"approvalId": "approval-0"})
+        self.assertFalse(host._activity_stopped)
+        self.assertEqual(len(host._activity_approvals), desktop._ACTIVITY_LIMIT)
+        self.assertEqual(host._activity_view(), {"phase": "waiting"})
+
+        # A distinct identifier beyond the limit still stops tracking.
+        host._consume_activity_approval("prompt.approval.requested", {"approvalId": "approval-new"})
+        self.assertTrue(host._activity_stopped)
+        self.assertEqual(host._activity_view(), {})
 
     def test_progress_projects_public_activity_changes(self):
         host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
