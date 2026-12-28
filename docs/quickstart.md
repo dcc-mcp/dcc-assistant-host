@@ -119,6 +119,14 @@ Start listening deliberately. Stop to put the last transcript in the draft, or
 cancel to discard it. Review the draft before sending. The read-aloud action
 uses a local voice when available. Realtime call settings stay in Desktop.
 
+While a turn is running, `read` exposes a bounded public activity projection in
+`pending`. It contains a phase and, for MCP or CUA calls, `publicDetails` with
+only the status, protocol, kind, opaque call token and attempt. Incremental
+`progress` returns the same fields with `activityChanged: true` whenever a tool
+or approval event changes. A cleared activity list is returned as an empty
+`publicDetails` array, so a host can remove stale indicators without reading
+private arguments, results, paths or model metadata.
+
 A compatible Maya adapter exposes read-only scene structure and model
 inspection. Select a single target or supply its exact path. A structural
 check can include a field and its upstream and downstream connections. The
