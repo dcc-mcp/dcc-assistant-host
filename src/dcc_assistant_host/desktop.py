@@ -760,6 +760,8 @@ class DesktopSession:
 
     def _remember_idle_cursor(self, snapshot):
         after = snapshot.get("after")
+        if self._active_run is not None:
+            return
         if not self._session_id or type(after) is not int or after < -1:
             return
         self._idle_cursors[self._session_id] = after
@@ -770,29 +772,46 @@ class DesktopSession:
     def _begin_run(self, run_key, attempt=None):
         if run_key == self._run_key and attempt == self._run_attempt:
             return
+        parked = self._partial_replies.pop(self._session_id, None)
         self._run_key = run_key
         self._run_attempt = attempt
         self._reset_activity()
-        self._event_cursor = self._idle_cursors.get(self._session_id, -1)
-        self._cursor_trusted = self._session_id in self._idle_cursors
-        parked = self._partial_replies.pop(self._session_id, None)
         if parked and parked["runKey"] == run_key and parked["attempt"] == attempt:
+            parked_cursor = parked.get("eventCursor")
+            self._event_cursor = (
+                parked_cursor if type(parked_cursor) is int and parked_cursor >= -1 else -1
+            )
+            self._cursor_trusted = False
+            calls = parked.get("activityCalls")
+            if isinstance(calls, dict):
+                self._activity_calls = {
+                    key: value.copy()
+                    for key, value in calls.items()
+                    if isinstance(key, tuple) and len(key) == 2 and isinstance(value, dict)
+                }
+            approvals = parked.get("activityApprovals")
+            if isinstance(approvals, (set, tuple, list)):
+                self._activity_approvals = {value for value in approvals if isinstance(value, str)}
+            self._activity_stopped = parked.get("activityStopped") is True
             self._partial_reply = parked["text"]
             # The parked text came from events before the cursor we restore; do
             # not trust incremental deltas from older positions twice.
-            self._cursor_trusted = False
         else:
+            self._event_cursor = self._idle_cursors.get(self._session_id, -1)
+            self._cursor_trusted = self._session_id in self._idle_cursors
             self._partial_reply = ""
 
     def _reset_activity(self):
         self._activity_calls = {}
         self._activity_approvals = set()
         self._activity_stopped = False
+        self._activity_revision = getattr(self, "_activity_revision", 0) + 1
 
     def _stop_activity(self):
         self._activity_calls.clear()
         self._activity_approvals.clear()
         self._activity_stopped = True
+        self._activity_revision = getattr(self, "_activity_revision", 0) + 1
 
     def _activity_token(self, run_key, attempt, field, value):
         if not isinstance(value, str) or not value.strip() or len(value) > _ACTIVITY_ID_LIMIT:
@@ -805,7 +824,7 @@ class DesktopSession:
                 field,
                 value,
             )
-        ).encode("utf-8")
+        ).encode("utf-8", "surrogatepass")
         return hashlib.sha256(material).hexdigest()
 
     @staticmethod
@@ -1012,10 +1031,13 @@ class DesktopSession:
                 self._stop_activity()
                 refresh = True
             elif kind in _ACTIVITY_TOOL_EVENTS:
+                self._activity_revision += 1
                 self._consume_activity_tool(kind, data)
             elif kind in _ACTIVITY_APPROVAL_EVENTS:
+                self._activity_revision += 1
                 self._consume_activity_approval(kind, data)
             elif kind == "dcc.mcp.tool":
+                self._activity_revision += 1
                 self._consume_activity_dcc_tool(data, seq)
         if refresh:
             return False, True
@@ -1142,6 +1164,7 @@ class DesktopSession:
         self._cursor_trusted = True
         changed, refresh = self._consume_events(run_key, self._session_id)
         if refresh:
+            self._stop_activity()
             self._active_run = None
             self._refresh_run = {
                 "sessionId": self._session_id,
@@ -1211,6 +1234,7 @@ class DesktopSession:
             or active.get("status") not in _ACTIVE_STATUSES
         ):
             return None
+        activity_revision = self._activity_revision
         changed, refresh = self._consume_events(run_key, session_id, incremental=True)
         if refresh:
             self._active_run = None
@@ -1231,6 +1255,11 @@ class DesktopSession:
             result["text"] = self._partial_reply
         if attempt is not None:
             result["attempt"] = attempt
+        if activity_revision != self._activity_revision:
+            activity = self._activity_view()
+            result["activityChanged"] = True
+            result["publicDetails"] = activity.get("publicDetails", [])
+            result["phase"] = activity.get("phase")
         return result
 
     def _workspace_operation(self, intent, action):
@@ -1549,12 +1578,19 @@ class DesktopSession:
             # Release any recording against its original session before switching,
             # otherwise the old recording stays live and cannot be cancelled.
             self._cancel_dictation()
-            # Park streamed text so reopening an active session does not lose it.
-            if self._session_id and self._run_key and self._partial_reply:
+            # Park streamed text and public activity so reopening an active
+            # session does not lose its visible progress or approval state.
+            if self._session_id and self._run_key:
                 self._partial_replies[self._session_id] = {
                     "runKey": self._run_key,
                     "attempt": self._run_attempt,
                     "text": self._partial_reply,
+                    "eventCursor": self._event_cursor,
+                    "activityCalls": {
+                        key: value.copy() for key, value in self._activity_calls.items()
+                    },
+                    "activityApprovals": tuple(self._activity_approvals),
+                    "activityStopped": self._activity_stopped,
                 }
                 if len(self._partial_replies) > 8:
                     self._partial_replies.pop(next(iter(self._partial_replies)))

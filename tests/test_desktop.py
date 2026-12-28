@@ -86,6 +86,35 @@ class TestDesktop(unittest.TestCase):
         self.assertEqual(host._partial_reply, "streamed")
         self.assertNotIn("one", host._partial_replies)
 
+    def test_reopening_active_session_restores_parked_public_activity(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._port = 1234
+        host._grant = "a" * 64
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 1
+        host._event_cursor = 7
+        host._activity_calls = {
+            ("prompt", "call-a"): {
+                "kind": "mcp",
+                "status": "running",
+                "token": "b" * 64,
+            }
+        }
+        host._activity_approvals = {"approval-a"}
+
+        with patch.object(desktop, "desktop_endpoint", return_value=1234):
+            with patch.object(host, "_post", return_value={"sessionId": "two"}):
+                host.call({"type": "openSession", "sessionId": "two"})
+                host._session_id = "one"
+                host._begin_run("run", 1)
+
+        self.assertEqual(host._event_cursor, 7)
+        self.assertEqual(host._activity_approvals, {"approval-a"})
+        self.assertEqual(host._activity_calls[("prompt", "call-a")]["kind"], "mcp")
+        self.assertEqual(host._activity_view()["phase"], "waiting")
+
     def test_unhashable_inspection_values_do_not_break_snapshot_reads(self):
         host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
         for bad in ([], {}, ["structure"], 1, True):
@@ -221,7 +250,12 @@ class TestDesktop(unittest.TestCase):
         host._session_current = True
         host._run_key = "run"
         host._run_attempt = 4
-        host._active_run = {"sessionId": "one", "runKey": "run", "status": "running"}
+        host._active_run = {
+            "sessionId": "one",
+            "runKey": "run",
+            "status": "running",
+            "attempt": 1,
+        }
         page = {
             "sessionId": "one",
             "after": 3,
@@ -352,6 +386,50 @@ class TestDesktop(unittest.TestCase):
         self.assertNotIn("old-call", repr(pending))
         self.assertNotIn("stale-call", repr(pending))
 
+    def test_pending_activity_is_cleared_when_a_new_attempt_requires_refresh(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run-current"
+        host._run_attempt = 1
+        host._active_run = {"sessionId": "one", "runKey": "run-current", "status": "running"}
+        page = {
+            "sessionId": "one",
+            "after": 2,
+            "events": [
+                {
+                    "seq": 1,
+                    "type": "prompt.tool.started",
+                    "data": {
+                        "runKey": "run-current",
+                        "attempt": 1,
+                        "toolId": "call-a",
+                        "toolTransport": "mcp",
+                        "kind": "mcp",
+                        "status": "running",
+                    },
+                },
+                {
+                    "seq": 2,
+                    "type": "prompt.tool.started",
+                    "data": {
+                        "runKey": "run-current",
+                        "attempt": 2,
+                        "toolId": "call-b",
+                        "toolTransport": "mcp",
+                        "kind": "mcp",
+                        "status": "running",
+                    },
+                },
+            ],
+        }
+        with patch.object(host, "_post", return_value=page):
+            pending = host._pending_turn("run-current", [])
+
+        self.assertNotIn("publicDetails", pending)
+        self.assertNotIn("phase", pending)
+        self.assertIsNotNone(host._refresh_run)
+
     def test_pending_activity_waits_for_approval_and_clears_on_terminal_event(self):
         host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
         host._session_id = "one"
@@ -448,6 +526,52 @@ class TestDesktop(unittest.TestCase):
             pending = host._pending_turn("run", [])
         self.assertEqual(pending["key"], "run")
         self.assertNotIn("publicDetails", pending)
+
+    def test_activity_token_handles_unpaired_unicode_identifiers(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        token = host._activity_token("run\ud800", 1, "toolId", "call\udcff")
+        self.assertRegex(token, r"^[0-9a-f]{64}$")
+
+    def test_progress_projects_public_activity_changes(self):
+        host = DesktopSession("bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", "maya")
+        host._port = 1234
+        host._grant = "a" * 64
+        host._session_id = "one"
+        host._session_current = True
+        host._run_key = "run"
+        host._run_attempt = 1
+        host._active_run = {
+            "sessionId": "one",
+            "runKey": "run",
+            "status": "running",
+            "attempt": 1,
+        }
+        page = {
+            "sessionId": "one",
+            "after": 1,
+            "events": [
+                {
+                    "seq": 1,
+                    "type": "dcc.mcp.tool",
+                    "data": {
+                        "runKey": "run",
+                        "attempt": 1,
+                        "requestId": "private-request-id",
+                        "success": True,
+                    },
+                }
+            ],
+        }
+        with patch.object(desktop, "desktop_endpoint", return_value=1234):
+            with patch.object(host, "_post", return_value=page):
+                result = host.call(
+                    {"type": "progress", "sessionId": "one", "runKey": "run", "attempt": 1}
+                )
+
+        self.assertTrue(result["activityChanged"])
+        self.assertEqual(result["phase"], "executing")
+        self.assertEqual(len(result["publicDetails"]), 1)
+        self.assertNotIn("private-request-id", repr(result))
 
     def test_progress_uses_idle_cursor_and_only_returns_changed_bound_text(self):
         identity = "bfc8c80d-9058-4bcf-bbe5-3faf9a31be89"
