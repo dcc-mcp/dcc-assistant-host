@@ -67,13 +67,14 @@ class WorkspaceBuildTests(unittest.TestCase):
         self.assertEqual(locks, json.loads(builder.LOCK.read_bytes()))
         self.assertIs(builder.build_kit.bundle.PIN, default)
 
-    def test_default_kit_uses_the_reviewed_links_build_with_matching_host_packages(self):
+    def test_default_kit_uses_the_reviewed_transfer_build_with_matching_host_packages(self):
         locks = json.loads(builder.LOCK.read_bytes())
         web, release, packages = builder._locked_inputs(locks, None, None, None)
-        self.assertEqual(release, builder.build_kit.motion_archive.LINKS)
-        self.assertEqual(web["ci_run"], "52565377619")
-        self.assertNotIn("review_merge", web)
-        self.assertEqual(web["revision"], "6ee604a52aa54ee120a90d27cb75b673bc233dd3")
+        self.assertEqual(release, builder.build_kit.motion_archive.CURRENT)
+        self.assertEqual(web["review_run"], "52616934169")
+        self.assertEqual(web["review_merge"], "cc46d01750b7b80f6efe3b2d9a30de29dee1f5d4")
+        self.assertNotIn("ci_run", web)
+        self.assertEqual(web["revision"], "ed455f5122b34e882160a9a89942da3c117eb083")
         self.assertEqual(set(packages), set(locks["web_variants"][release.version]["packages"]))
         for name, record in packages.items():
             self.assertEqual(builder._identity(record)[0], locks["packages"][name]["repo"])
@@ -99,6 +100,7 @@ class WorkspaceBuildTests(unittest.TestCase):
             motion.FOCUS,
             motion.WORKBENCH,
             motion.RECONNECT,
+            motion.LINKS,
         ):
             with self.subTest(version=release.version):
                 web, selected, _ = builder._locked_inputs(
