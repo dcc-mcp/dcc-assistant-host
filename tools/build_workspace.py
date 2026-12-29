@@ -206,27 +206,44 @@ def _web(source, release):
     return source / "artifacts" / release.filename
 
 
-def _ci_archive(web, release, scratch):
-    """Fetch the named main-push artifact. Its committed SHA-256 remains authoritative."""
-    repo, revision = _identity(web)
-    run_id = web["ci_run"]
+def _ci_source(web):
+    """Distinguish a published main build from an explicitly reviewed merge artifact."""
+    reviewed = "review_run" in web or "review_merge" in web
+    run_id = web.get("review_run" if reviewed else "ci_run")
     if (
-        repo != "dcc-mcp/dcc-assistant"
+        web.get("repo") != "dcc-mcp/dcc-assistant"
         or not isinstance(run_id, str)
         or not re.fullmatch(r"[1-9][0-9]{0,19}", run_id)
+        or (
+            reviewed
+            and (
+                "ci_run" in web
+                or not isinstance(web.get("review_merge"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", web["review_merge"])
+            )
+        )
     ):
         raise ValueError("Invalid web CI source")
+    return run_id, web.get("review_merge")
+
+
+def _ci_archive(web, release, scratch):
+    """Download only the locked workflow output. The caller verifies the archive digest."""
+    repo, revision = _identity(web)
+    run_id, merge = _ci_source(web)
     run = json.loads(_run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"], capture=True))
     if (
         not isinstance(run, dict)
         or not isinstance(run.get("head_repository"), dict)
         or run["head_repository"].get("full_name") != repo
         or run.get("head_sha") != revision
-        or run.get("head_branch") != "main"
+        or (not merge and run.get("head_branch") != "main")
         or run.get("path") != ".github/workflows/verify.yml"
-        or run.get("event") != "push"
+        or run.get("event") != ("pull_request" if merge else "push")
         or run.get("conclusion") != "success"
     ):
+        if merge:
+            raise ValueError("Web CI run does not match the reviewed pull request")
         raise ValueError("Web CI run does not match the locked main build")
     destination = scratch / "verified-web"
     _run(
@@ -238,7 +255,7 @@ def _ci_archive(web, release, scratch):
             "--repo",
             repo,
             "--name",
-            "dcc-assistant-web-" + revision,
+            "dcc-assistant-web-" + (merge or revision),
             "--dir",
             destination,
         ]
@@ -312,16 +329,21 @@ def _verify_desktop_source(source, native, web, release, archive_bytes):
         return _run(["git", "cat-file", "blob", desktop + ":" + path], cwd=source, capture=True)
 
     record = json.loads(committed("docs/assistant-build-pin.json"))
+    run_id, merge = _ci_source(web)
     expected = {
         "schema": "dcc-mcp/assistant-build-pin/v1",
         "upstream_repository": web["repo"],
         "upstream_commit": web["revision"],
-        "upstream_ci_run": web.get("ci_run"),
+        "upstream_ci_run": run_id,
         "version": release.version,
         "archive": release.filename,
         "sha256": release.sha256,
     }
-    if not web.get("ci_run") or any(record.get(k) != v for k, v in expected.items()):
+    if merge:
+        expected.update(upstream_event="pull_request", upstream_merge_commit=merge)
+    elif record.get("upstream_event", "push") != "push" or "upstream_merge_commit" in record:
+        raise ValueError("Desktop build pin differs from the selected SDK release")
+    if any(record.get(k) != v for k, v in expected.items()):
         raise ValueError("Desktop build pin differs from the selected SDK release")
 
     inventory = json.loads(committed("src-tauri/src/embedded_assistant/preview-current.json"))
@@ -376,7 +398,7 @@ def assemble(
         scratch = Path(staging)
         roots = [p.resolve() for p in source_root]
         if archive is None:
-            if "ci_run" in web:
+            if "ci_run" in web or "review_run" in web:
                 archive = _ci_archive(web, release, scratch)
             else:
                 archive = _web(_source(web, scratch, roots, fetch), release)
@@ -427,7 +449,7 @@ def main():
     )
     parser.add_argument(
         "--web-version",
-        choices=("0.1.0", "0.1.1", "0.1.3", "0.1.4", "0.1.5", "0.1.6"),
+        choices=("0.1.0", "0.1.1", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.1.7", "0.1.8", "0.1.9"),
         help="Locked web release (default: workspace pin, or the exact --archive filename)",
     )
     parser.add_argument(

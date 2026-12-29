@@ -83,6 +83,48 @@ class DesktopPinTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Desktop build pin"):
                     self.verify()
 
+    def test_reviewed_kit_requires_the_exact_pull_request_build(self):
+        self.web["review_run"] = self.web.pop("ci_run")
+        self.web["review_merge"] = "a" * 40
+        with self.assertRaisesRegex(ValueError, "Desktop build pin"):
+            self.verify()
+        self.record.update(upstream_event="pull_request", upstream_merge_commit="a" * 40)
+        self.assertEqual(self.verify()["public_assets"], 2)
+        for field, value in (("upstream_event", "push"), ("upstream_merge_commit", "b" * 40)):
+            with patch.dict(self.record, {field: value}):
+                with self.assertRaisesRegex(ValueError, "Desktop build pin"):
+                    self.verify()
+        self.web["ci_run"] = "23"
+        with self.assertRaisesRegex(ValueError, "Invalid web CI source"):
+            self.verify()
+
+    def test_review_download_uses_the_merge_name_but_checks_the_original_head(self):
+        self.web["review_run"] = self.web.pop("ci_run")
+        self.web["review_merge"] = "a" * 40
+        run = {
+            "head_repository": {"full_name": self.web["repo"]},
+            "head_sha": self.web["revision"],
+            "head_branch": "topic",
+            "path": ".github/workflows/verify.yml",
+            "event": "pull_request",
+            "conclusion": "success",
+        }
+        with patch.object(builder, "_run", return_value=json.dumps(run)) as request:
+            builder._ci_archive(self.web, self.release, Path("scratch"))
+            self.assertIn("dcc-assistant-web-" + "a" * 40, request.call_args[0][0])
+        for field, value in (
+            ("head_sha", "a" * 40),
+            ("event", "push"),
+            ("conclusion", "failure"),
+            ("head_repository", {"full_name": "other/dcc-assistant"}),
+        ):
+            with patch.object(
+                builder, "_run", return_value=json.dumps({**run, field: value})
+            ) as request:
+                with self.assertRaisesRegex(ValueError, "reviewed pull request"):
+                    builder._ci_archive(self.web, self.release, Path("scratch"))
+                request.assert_called_once()
+
     def test_rejects_changed_missing_and_extra_public_assets(self):
         assets = self.inventory["assets"]
         for value in ({}, {**assets, "host.js": "0" * 64}, {**assets, "index.html": "1" * 64}):

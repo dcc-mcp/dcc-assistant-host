@@ -69,6 +69,15 @@ IN = {**BLANK, "handoffId": INCOMING["id"]}
 
 
 class TestHandoff(unittest.TestCase):
+    def test_duplicates_outside_the_display_limit_cannot_become_targets_or_receipts(self):
+        for duplicate in (TARGET, {**TARGET, "id": uid(30)}):
+            rows = [TARGET] + [None] * 6 + [duplicate]
+            self.assertEqual(desktop._choices(rows, 7, desktop._target, LOCAL), [])
+        rows = [INCOMING] + [None] * 15 + [INCOMING]
+        self.assertEqual(desktop._choices(rows, 16, desktop._incoming, LOCAL), [])
+        self.assertIsNone(desktop._target({**TARGET, "dccType": "other"}, LOCAL))
+        self.assertEqual(desktop._choices([TARGET] + [None] * 1024, 7, desktop._target, LOCAL), [])
+
     def setUp(self):
         endpoint = patch.object(desktop, "desktop_endpoint", return_value=1234)
         self.endpoint = endpoint.start()
@@ -291,6 +300,29 @@ class TestHandoff(unittest.TestCase):
         # rejected locally; the broker enforces its own advertised bounds.
         self.send(IN, "😀" * 4097)
         self.send(IN, "  indented reply\n  ")
+
+    def test_multi_image_quota_does_not_override_handoff_or_model_view_exclusions(self):
+        self.connect(handoffVersion=1)
+        self.refresh(
+            maxAttachments=12,
+            maxImages=12,
+            totalAttachmentBytes=12 * 1024 * 1024,
+            skills=[
+                {"id": "views", "inspection": "modelViews"},
+                {"id": "structure", "inspection": "structure"},
+            ],
+        )
+        images = [IMAGE, {**IMAGE, "name": "second.webp", "mimeType": "image/webp", "data": "ZA=="}]
+        self.reject({**OUT, "attachments": [TEXT]})
+        self.reject({**OUT, "attachments": images})
+        self.reject({**IN, "attachments": [TEXT] + images})
+        self.send({**IN, "attachments": [TEXT]})
+        inspection = {"nodeName": "mesh"}
+        views = {**BLANK, "skillIds": ["views"], "attachments": [TEXT] + images}
+        self.reject(views)
+        self.reject({**views, "inspection": inspection})
+        self.send({**views, "attachments": [TEXT]})
+        self.send({**views, "skillIds": ["structure"], "inspection": inspection})
 
     def test_utf8_files_respect_advertised_and_broker_byte_limits(self):
         self.connect(handoffVersion=1)

@@ -1,6 +1,7 @@
 """The only frontend this host may load is a reviewed build from dcc-mcp/dcc-assistant."""
 
 import hashlib
+import os
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -87,10 +88,27 @@ def _verify_assets(root):
     return seen == set(_ASSETS)
 
 
-def packaged_entry() -> Path:
+def packaged_entry(*, prefer_desktop=False) -> Path:
+    """Resolve a verified local entry. Never discover, launch or contact Desktop here."""
     if PIN is None:
         raise NotReady("No reviewed DCC Assistant web release is pinned in this installation.")
     root = Path(__file__).resolve().parent / "_web"
+    linked = root.with_name("linked-ui.sha256")
+    if __package__ and os.path.lexists(str(linked)):
+        from .desktop_ui import linked_entry
+
+        return linked_entry(linked)
+    # A damaged full kit is not a thin installation. Keep the offline path
+    # independent of Desktop, including when inspecting a standalone kit copy.
+    thin = not os.path.lexists(str(root))
+    if __package__ and (prefer_desktop is True or thin):
+        from .desktop_ui import cached_entry
+
+        try:
+            return cached_entry()
+        except NotReady:
+            if thin:
+                raise
     marker = root / ".release-sha256"
     entry = root / "index.html"
     try:
@@ -107,10 +125,13 @@ def packaged_entry() -> Path:
     raise NotReady("The pinned web bundle is missing from this installation. Reinstall the wheel.")
 
 
-def packaged_assets():
+def packaged_assets(*, prefer_desktop=False):
     """Return a fresh pinned manifest for renderers that recheck every asset at mount."""
-    entry = packaged_entry()
-    data = entry.read_bytes()
+    entry = packaged_entry(prefer_desktop=prefer_desktop)
+    try:
+        data = entry.read_bytes()
+    except OSError:
+        raise NotReady("The reviewed host entry changed. Retry opening DCC Buddy.") from None
     if "host.js" not in _ASSETS or hashlib.sha256(data).hexdigest() != _ASSETS["index.html"]:
         raise NotReady("The reviewed host entry could not be verified")
     styles = _Styles()

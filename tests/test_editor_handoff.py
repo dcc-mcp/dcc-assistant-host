@@ -84,7 +84,7 @@ class DocumentReplacement(unittest.TestCase):
         nonce = self.bridge._nonce
         self.assertTrue(self.bridge.ready(nonce))
         self.assertEqual(self.bridge.collect(ticket, nonce), {"status": "failed"})
-        self.old.loadStarted.connect.call_args.args[0]()
+        self.old.loadStarted.connect.call_args[0][0]()
         self.assertTrue(self.bridge.document_ready)
         self.assertIsNotNone(self.bridge.submit({"type": "read"}, nonce))
         self.transport.close.assert_not_called()

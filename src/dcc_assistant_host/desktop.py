@@ -6,25 +6,37 @@ import http.client
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 from collections import Counter
+from importlib import import_module
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from . import run_input
+from . import bundle, run_input
 from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
+from .launch_protocol import request_launch
 
 _ROUTE = "/assistant/v1"
 _WRITE_TIMEOUT = 60
+MAX_COMPOSER_REQUEST = 18 * 1024 * 1024
+MAX_ATTACHMENTS = 12
 _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_NOTE = 2048
 _MAX_TEXT = 4096
 _MAX_IMAGE = 1024 * 1024
+_MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024
+_ATTACHMENT_LIMITS = {
+    "maxAttachments": MAX_ATTACHMENTS,
+    "maxImages": 12,
+    "totalAttachmentBytes": _MAX_TOTAL_ATTACHMENT_BYTES,
+}
 _MAX_REPLY = 32768
 _MAX_FIELD = 256
 _TURN_FIELDS = {"referenceSessionIds", "skillIds", "attachments"}
@@ -53,6 +65,8 @@ _ACTIVITY_APPROVAL_EVENTS = frozenset({"prompt.approval.requested", "prompt.appr
 _ACTIVITY_LIMIT = 32
 _ACTIVITY_ID_LIMIT = 1024
 _RECONNECT_INTERVAL = 2.0
+_WORKBENCH_FIELDS = {"version", "port", "hostPid", "instanceId", "dccType", "webSha256"}
+_WORKBENCH_OWNER_TTL = 0.5
 _SERVICE = Path(__file__).resolve().parent / "_native" / "dcc-buddy-service.exe"
 _service_lock = threading.Lock()
 _service_process = None
@@ -160,7 +174,13 @@ def _identity(row):
         return None
     instance = canonical_id(row.get("instanceId"))
     dcc, pid = row.get("dccType"), row.get("pid")
-    if not instance or not _nonblank(dcc) or type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+    if (
+        not instance
+        or not isinstance(dcc, str)
+        or dcc not in SUPPORTED_HOSTS
+        or type(pid) is not int
+        or not 0 < pid <= 0xFFFFFFFF
+    ):
         return None
     return {"instanceId": instance, "dccType": dcc, "pid": pid}
 
@@ -222,10 +242,20 @@ def _incoming(row, local):
 
 
 def _choices(rows, limit, project, local):
-    projected = (project(row, local) for row in rows[:limit])
+    # Apply display limits only after checking ambiguity across the response.
+    # A duplicate just past the visible rows must not make an ID actionable.
+    if len(rows) > 1024:
+        return []
+    projected = (project(row, local) for row in rows)
     items = [item for item in projected if item]
     counts = Counter(item["id"] for item in items)
-    return [item for item in items if counts[item["id"]] == 1]
+    instances = Counter(item["instanceId"] for item in items if "instanceId" in item)
+    return [
+        item
+        for item in items
+        if counts[item["id"]] == 1
+        and ("instanceId" not in item or instances[item["instanceId"]] == 1)
+    ][:limit]
 
 
 def _dcc_skills(rows, choices):
@@ -294,14 +324,17 @@ def _composer(raw, local, session, handoff_version):
         "imageBytes": limit("imageBytes", _MAX_IMAGE),
         "skills": list(skills.values()),
     }
+    # Absence selects legacy behavior. An explicit zero or malformed limit must
+    # survive projection as zero, even on connections without handoff support.
+    for key, maximum in _ATTACHMENT_LIMITS.items():
+        if key in raw:
+            result[key] = limit(key, maximum)
     if inventory:
         result["dccSkills"] = inventory
     if handoff_version != 1:
         return result
     if isinstance(raw.get("targets"), list):
-        targets = _choices(raw["targets"], 7, _target, local)
-        counts = Counter(item["instanceId"] for item in targets)
-        result["targets"] = [item for item in targets if counts[item["instanceId"]] == 1]
+        result["targets"] = _choices(raw["targets"], 7, _target, local)
     if isinstance(raw.get("handoffs"), list):
         result["handoffs"] = _choices(raw["handoffs"], 16, _incoming, local)
     if session:
@@ -311,7 +344,18 @@ def _composer(raw, local, session, handoff_version):
     return result
 
 
+def encode_composer_request(value):
+    """Bound the UTF-8 JSON sent across each transport, including Base64 overhead."""
+    data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    if len(data) > MAX_COMPOSER_REQUEST:
+        raise ValueError("Composer request is too large")
+    return data
+
+
 def _attachment(file, text_limit, image_limit):
+    """Return a wire record and the number of bytes in its original content."""
     if not isinstance(file, dict) or file.keys() != {"name", "mimeType", "encoding", "data"}:
         raise ValueError("Invalid attachment fields")
     name, data = file["name"], file["data"]
@@ -320,7 +364,10 @@ def _attachment(file, text_limit, image_limit):
     if not isinstance(data, str) or not data:
         raise ValueError("Empty or invalid attachment")
     if file["encoding"] == "text" and file["mimeType"] == "text/plain":
-        if "\0" in data or not _fits(data, text_limit):
+        if len(data) > text_limit or "\0" in data:
+            raise ValueError("Invalid UTF-8 text attachment or size")
+        size = len(data.encode("utf-8"))
+        if size > text_limit:
             raise ValueError("Invalid UTF-8 text attachment or size")
     elif (
         image_limit
@@ -328,11 +375,15 @@ def _attachment(file, text_limit, image_limit):
         and file["mimeType"] in ("image/png", "image/jpeg", "image/webp")
         and len(data) <= 4 * ((image_limit + 2) // 3)
     ):
-        if not 0 < len(base64.b64decode(data, validate=True)) <= image_limit:
-            raise ValueError("Invalid image size")
+        decoded = base64.b64decode(data, validate=True)
+        size = len(decoded)
+        # Python versions differ on excess padding and unused bits. Rust's
+        # standard decoder requires canonical, padded Base64.
+        if not 0 < size <= image_limit or base64.b64encode(decoded).decode("ascii") != data:
+            raise ValueError("Invalid image size or encoding")
     else:
         raise ValueError("Unsupported attachment")
-    return dict(file)
+    return dict(file), size
 
 
 def _selected_ids(values, available, limit):
@@ -381,10 +432,40 @@ class _TurnOptions:
         }
         self.text_limit = composer["attachmentBytes"]
         self.image_limit = composer["imageBytes"]
+        self.max_attachments = composer.get("maxAttachments", 8)
+        self.max_images = composer.get("maxImages", 1)
+        self.total_bytes = composer.get("totalAttachmentBytes", _MAX_TOTAL_ATTACHMENT_BYTES)
+        self.legacy_attachments = _ATTACHMENT_LIMITS.keys().isdisjoint(composer)
         self.choices = {
             key: {item["id"] for item in composer.get(field, [])}
             for key, field in _DIRECTIONS.items()
         }
+
+    def _attachments(self, files, *, outgoing, allow_images):
+        if not isinstance(files, list) or len(files) > (0 if outgoing else self.max_attachments):
+            raise ValueError("Invalid attachments for this turn")
+        images_left = self.max_images if allow_images else 0
+        remaining = self.total_bytes
+        seen = set()
+        result = []
+        for file in files:
+            item, size = _attachment(
+                file,
+                min(self.text_limit, remaining),
+                min(self.image_limit, remaining) if images_left else 0,
+            )
+            # Canonical Base64 identifies the image even if renamed. Clipboard
+            # images can share a name. Legacy text lists allowed repeated rows.
+            is_image = item["encoding"] == "base64"
+            key = (None if is_image else item["name"], item["data"])
+            if not self.legacy_attachments and key in seen:
+                raise ValueError("Duplicate attachment")
+            seen.add(key)
+            if is_image:
+                images_left -= 1
+            remaining -= size
+            result.append(item)
+        return result
 
     def select(self, context, workspace_id=None, skill_id=None):
         fields = context.keys() - _TURN_FIELDS - {"workspaceId"}
@@ -435,21 +516,16 @@ class _TurnOptions:
                 if attribute is not None:
                     projected["attribute"] = attribute
                 result["inspection"] = projected
-        files = context["attachments"]
-        if not isinstance(files, list) or len(files) > (0 if outgoing else 8):
-            raise ValueError("Invalid attachments for this turn")
-        image_limit = 0 if fields or inspection_kind == "modelViews" else self.image_limit
         selected = self.workspace.get("selected") if self.workspace else None
         if workspace_id is not None and (
             selected is None or workspace_id != selected["id"] or fields
         ):
             raise ValueError("The selected workspace is no longer available")
-        result["attachments"] = []
-        for file in files:
-            item = _attachment(file, self.text_limit, image_limit)
-            if item["encoding"] == "base64":
-                image_limit = 0
-            result["attachments"].append(item)
+        result["attachments"] = self._attachments(
+            context["attachments"],
+            outgoing=outgoing,
+            allow_images=not fields and inspection_kind != "modelViews",
+        )
         if workspace_id is not None:
             result["workspaceId"] = workspace_id
         return result
@@ -565,12 +641,16 @@ def _descriptor_identity(info, raw):
     )
 
 
-def desktop_endpoint(*, with_identity=False):
+def _run_directory():
     home = os.environ.get("CUEMESH_HOME")
     if not home:
         user = os.environ.get("USERPROFILE") or os.environ.get("HOME") or tempfile.gettempdir()
         home = Path(user) / ".dcc-buddy" / "cuemesh"
-    descriptor = Path(home) / "run" / "assistant-v1.json"
+    return Path(home) / "run"
+
+
+def desktop_endpoint(*, with_identity=False):
+    descriptor = _run_directory() / "assistant-v1.json"
     with descriptor.open("rb") as source:
         raw = source.read(4097)
         if with_identity:
@@ -596,6 +676,130 @@ def desktop_endpoint(*, with_identity=False):
     return address.port
 
 
+def _workbench_matches(row, instance):
+    if type(row) is not dict or row.keys() != _WORKBENCH_FIELDS:
+        return False
+    digest = getattr(bundle.PIN, "sha256", None)
+    return (
+        type(row["version"]) is int
+        and row["version"] == 1
+        and type(row["port"]) is int
+        and 1 <= row["port"] <= 65535
+        and type(row["hostPid"]) is int
+        and row["hostPid"] == instance["pid"] == os.getpid()
+        and type(row["instanceId"]) is str
+        and row["instanceId"] == instance["instanceId"]
+        and type(row["dccType"]) is str
+        and row["dccType"] == instance["dccType"]
+        and type(row["webSha256"]) is str
+        and re.fullmatch("[0-9a-f]{64}", row["webSha256"]) is not None
+        and row["webSha256"] == digest
+    )
+
+
+def _unique_endpoint_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("Ambiguous CueMesh descriptor")
+    return record
+
+
+def _workbench_endpoint(port):
+    """Only Desktop's embedded, local CueMesh instance can supply the workbench."""
+    path = _run_directory() / "cuemesh.endpoint.json"
+    with path.open("rb") as source:
+        raw = source.read(4097)
+        info = os.fstat(source.fileno())
+    if len(raw) > 4096:
+        raise ValueError("Oversized CueMesh descriptor")
+    record = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_endpoint_fields)
+    if (
+        not isinstance(record, dict)
+        or record.get("product", "CueMesh") != "CueMesh"
+        or record.get("mode") != "local"
+        or record.get("token_required") is not False
+        or record.get("bind") != "127.0.0.1:{}".format(port)
+        or type(record.get("pid")) is not int
+        or type(record.get("owner_pid")) is not int
+        or not 0 < record["pid"] <= 0xFFFFFFFF
+        or record["pid"] != record["owner_pid"]
+    ):
+        raise ValueError("Unverified CueMesh endpoint")
+    return record["pid"], path, _descriptor_identity(info, raw)
+
+
+def _windows_listener_table():
+    """Read Windows IPv4 listening sockets only, without connecting to either port."""
+    if sys.platform != "win32":
+        return b""
+    import ctypes
+
+    # Use an absolute system path even on Python 3.7, which predates winmode.
+    directory = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
+    if not 0 < length < len(directory):
+        return b""
+    query = ctypes.WinDLL(os.path.join(directory.value, "iphlpapi.dll")).GetExtendedTcpTable
+    dword = ctypes.c_uint32
+    query.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(dword),
+        ctypes.c_int,
+        dword,
+        ctypes.c_int,
+        dword,
+    )
+    query.restype = dword
+    size = dword()
+    buffer = None
+    for _ in range(4):
+        # TCP_TABLE_OWNER_PID_LISTENER = 3, ERROR_INSUFFICIENT_BUFFER = 122.
+        status = query(buffer, ctypes.byref(size), False, socket.AF_INET, 3, 0)
+        if status == 122 and 0 < size.value <= 8 * 1024 * 1024:
+            buffer = ctypes.create_string_buffer(size.value)
+            continue
+        if status == 0 and buffer is not None and size.value <= len(buffer):
+            return buffer[: size.value]
+        break
+    return b""
+
+
+def _desktop_owns_listeners(assistant_port, workbench_port, pid):
+    # MIB_TCPTABLE_OWNER_PID starts with a DWORD count, then six-DWORD rows.
+    # Compare both ports in a single OS snapshot and reject ambiguous owners.
+    data = _windows_listener_table()
+    if len(data) < 4:
+        return False
+    count = struct.unpack_from("<I", data)[0]
+    row = struct.Struct("<I4sI8xI")
+    if count > (len(data) - 4) // row.size:
+        return False
+    expected = {assistant_port, workbench_port}
+    found = set()
+    for index in range(count):
+        state, address, raw_port, owner = row.unpack_from(data, 4 + index * row.size)
+        port = socket.ntohs(raw_port & 0xFFFF)
+        if state != 2 or port not in expected:  # MIB_TCP_STATE_LISTEN
+            continue
+        if address == b"\x00\x00\x00\x00":
+            return False
+        if address == b"\x7f\x00\x00\x01":
+            if port in found or owner != pid:
+                return False
+            found.add(port)
+    return found == expected
+
+
+def workbench_input_protocol():
+    """A prewarm worker or an older linked kit may contain only the base SDK."""
+    try:
+        return import_module(".workbench_input", __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name != __package__ + ".workbench_input":
+            raise
+        return None
+
+
 class DesktopSession:
     """Hold the expiring grant and selected conversation in the originating process."""
 
@@ -607,36 +811,47 @@ class DesktopSession:
             raise ValueError("Expected a complete, nonzero instance UUID")
         self._instance = {"dccType": dcc_type, "instanceId": instance_id, "pid": os.getpid()}
         self._activity_namespace = uuid4().hex
+        self._input_protocol = workbench_input_protocol()
+        self._may_wake = True
+        self._closing = threading.Event()
         self._reset_connection(None)
 
     def _post(self, operation, payload, timeout=10):
         if self._instance["pid"] != os.getpid():
             raise RuntimeError("The originating host process changed")
-        headers = {"Content-Type": "application/json"}
-        if self._grant is not None:
-            # The endpoint can be replaced while reading a progress page, closing a
-            # panel or finishing a recording. Never carry an old bearer across it.
-            if self._endpoint_identity is not None:
-                port, _ = self._refresh_endpoint(allow_reconnect=False)
-                if port != self._port or self._grant is None:
-                    raise RuntimeError("The Assistant connection changed")
-            headers["Authorization"] = "Bearer " + self._grant
         envelope = {
             "version": 1,
             "instance": self._instance,
             "operation": operation,
             "payload": payload,
         }
+        body = (
+            encode_composer_request(envelope)
+            if operation == "send"
+            else json.dumps(envelope).encode("utf-8")
+        )
+        headers = {"Content-Type": "application/json"}
+        if self._grant is not None:
+            # A broker can be replaced even while encoding a large image turn.
+            # Check its generation after serialization, before using the bearer.
+            if self._endpoint_identity is not None:
+                port, _ = self._refresh_endpoint(allow_reconnect=False)
+                if port != self._port or self._grant is None:
+                    raise RuntimeError("The Assistant connection changed")
+            headers["Authorization"] = "Bearer " + self._grant
         connection = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
         try:
-            connection.request("POST", _ROUTE, json.dumps(envelope).encode("utf-8"), headers)
+            connection.request("POST", _ROUTE, body, headers)
             response = connection.getresponse()
             raw = response.read(_MAX_RESPONSE + 1)
             if response.status != 200:
                 raise _DesktopRejected(response.status)
             if len(raw) > _MAX_RESPONSE:
                 raise RuntimeError("Desktop Assistant response is too large")
-            reply = json.loads(raw)
+            if operation == "workbenchInput":
+                reply = json.loads(raw, object_pairs_hook=_unique_endpoint_fields)
+            else:
+                reply = json.loads(raw)
             if (
                 not isinstance(reply, dict)
                 or type(reply.get("version")) is not int
@@ -650,6 +865,8 @@ class DesktopSession:
             connection.close()
 
     def _connect(self, *, force=False):
+        self.stop_workbench_input()
+        self._workbench_check = None
         now = monotonic()
         # Dedup is scoped to one broker generation: _refresh_endpoint clears the
         # flag and cooldown when the descriptor identity changes, so a new broker
@@ -672,10 +889,15 @@ class DesktopSession:
             self._requested = False
             raise RuntimeError("Desktop did not issue a valid Assistant grant")
         self._grant = grant
+        # Do not relaunch an owner that the user chose to quit. Keep discovering
+        # new generations, and reserve activation for another explicit open.
+        self._may_wake = False
         feature = negotiated.get("handoffVersion")
         self._handoff_version = 1 if type(feature) is int and feature == 1 else None
 
     def _clear_authorization(self, *, notify=True):
+        self.stop_workbench_input(notify=notify)
+        self._workbench_check = None
         if self._session_id:
             self._reconnected = {"previousSessionId": self._session_id}
         try:
@@ -733,6 +955,8 @@ class DesktopSession:
         return port, changed
 
     def _reset_connection(self, port):
+        self._input_binding = None
+        self._workbench_check = None
         self._port = port
         self._grant = None
         self._session_id = None
@@ -1056,7 +1280,55 @@ class DesktopSession:
         self._event_cursor = after
         return bool(accepted), False
 
+    def _workbench_owner(self, row, previous=None):
+        if (
+            self._grant is None
+            or self._endpoint_identity is None
+            or not _workbench_matches(row, self._instance)
+            or row["port"] == self._port
+        ):
+            return None
+        try:
+            # Re-read the small descriptors even on a cache hit. Only the OS
+            # lookup can be reused, and a hit never extends its lifetime.
+            broker = (self._port, self._endpoint_identity)
+            endpoint = _workbench_endpoint(row["port"])
+            key = (broker, endpoint, row["port"], row["webSha256"])
+            now = monotonic()
+            if previous and previous[0] == key and now < previous[1]:
+                check = previous
+            else:
+                if not _desktop_owns_listeners(self._port, row["port"], endpoint[0]):
+                    return None
+                if _workbench_endpoint(row["port"]) != endpoint:
+                    return None
+                check = (key, now + _WORKBENCH_OWNER_TTL)
+            if desktop_endpoint(with_identity=True) != broker:
+                return None
+        except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
+            # An unverifiable optional entry must not invalidate a working session.
+            return None
+        return check
+
+    def _workbench(self, row, previous):
+        self._workbench_check = self._workbench_owner(row, previous)
+        if self._workbench_check is None:
+            return None
+        return dict(row)
+
     def _snapshot(self, reconnected=False):
+        try:
+            return self._read_snapshot(reconnected)
+        except _DesktopRejected as exc:
+            self.stop_workbench_input(notify=exc.status not in (401, 403))
+            raise
+        except Exception:
+            self.stop_workbench_input()
+            raise
+
+    def _read_snapshot(self, reconnected=False):
+        previous_check, self._workbench_check = self._workbench_check, None
+        authority = (self._grant, self._port, self._endpoint_identity)
         selection = {"sessionId": self._session_id}
         if self._handoff_version == 1:
             selection["handoffVersion"] = 1
@@ -1166,7 +1438,127 @@ class DesktopSession:
             self._cancel_dictation()
         if current:
             self._remember_idle_cursor(snapshot)
+        workbench = self._workbench(snapshot.get("workbench"), previous_check)
+        if authority != (self._grant, self._port, self._endpoint_identity):
+            workbench = self._workbench_check = None
+        if workbench is not None:
+            view["workbench"] = workbench
+        if (
+            workbench is not None
+            and self._input_protocol is not None
+            and self._session_id is None
+            and view["sessionId"] is None
+            and view["sessions"] == []
+            and snapshot.get("pending") is None
+            and runs == []
+            and self._dictation_recording is None
+        ):
+            owner = self._workbench_check[0]
+            binding = self._input_binding
+            if (
+                binding is None
+                or binding.owner != owner
+                or binding.agent != agent
+                or binding.grant != self._grant
+                or binding.hint != workbench
+            ):
+                self.stop_workbench_input()
+                if authority != (self._grant, self._port, self._endpoint_identity):
+                    raise RuntimeError("The Assistant connection changed")
+                self._input_binding = self._input_protocol.Binding(
+                    workbench, owner, self._grant, agent
+                )
+        else:
+            self.stop_workbench_input()
         return view
+
+    def workbench_input_generation(self, *, receipt=False):
+        """A private identity token for queued calls and uncollected replies. No I/O."""
+        binding = self._input_binding
+        if (
+            binding is not None
+            and self._grant is not None
+            and binding.grant == self._grant
+            and binding.owner[0] == (self._port, self._endpoint_identity)
+            and self._session_id is None
+            and not self._session_current
+            and self._active_run is None
+            and self._dictation_recording is None
+            and _workbench_matches(binding.hint, self._instance)
+        ):
+            return binding.receipts if receipt else binding.generation
+        return None
+
+    def _input_owner_current(self, binding):
+        # Neither side of an input operation may use the snapshot listener cache.
+        if self.workbench_input_generation() is not binding.generation:
+            return False
+        check = self._workbench_owner(binding.hint)
+        return (
+            check is not None
+            and check[0] == binding.owner
+            and self.workbench_input_generation() is binding.generation
+        )
+
+    def _require_input_owner(self, binding):
+        if self._input_owner_current(binding):
+            return
+        if self._input_binding is binding:
+            # A negative live check supersedes even a recent positive snapshot.
+            self._workbench_check = None
+            self._input_binding = None
+        raise RuntimeError("The workbench binding changed")
+
+    def stop_workbench_input(self, *, notify=True):
+        """Retire this frame. Never deliver its cancellation to another broker."""
+        binding = self._input_binding
+        if binding is None:
+            return
+        cancel = binding.take_cancel()
+        authorized = notify and cancel is not None and self._input_owner_current(binding)
+        self._input_binding = None
+        if authorized:
+            try:
+                self._post("workbenchInput", cancel, timeout=2)
+            except _DesktopRejected as error:
+                if error.status in (401, 403):
+                    self._clear_authorization(notify=False)
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                pass
+
+    def _workbench_input(self, intent):
+        if type(intent) is not dict or intent.keys() != {"type", "request"}:
+            raise ValueError("Unexpected workbench input fields")
+        if self._input_protocol is None:
+            raise RuntimeError("Workbench input is unavailable")
+        request = self._input_protocol.checked_payload(intent["request"])
+        binding = self._input_binding
+        if binding is None or not binding.accepts(request):
+            raise RuntimeError("Workbench input is unavailable")
+        self._require_input_owner(binding)
+        action = request["action"]
+        try:
+            cancel = binding.begin(request)
+            if cancel is not None:
+                # A new frame supersedes an abandoned draft. Cancel only the old pair.
+                self._post("workbenchInput", cancel, timeout=2)
+                self._require_input_owner(binding)
+            response = self._post("workbenchInput", request, timeout=_WRITE_TIMEOUT)
+            self._require_input_owner(binding)
+            result = self._input_protocol.receipt(request, response)
+            if any(self._grant in item for item in result.values() if isinstance(item, str)):
+                raise RuntimeError("Invalid workbench response")
+        except _DesktopRejected:
+            if action == "start":
+                binding.recording = None
+            raise
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            # An uncertain start may already be recording. Never replay the action.
+            if binding.recording is not None and self._input_binding is binding:
+                self.stop_workbench_input()
+            raise RuntimeError("Workbench input failed") from None
+        binding.complete(request, result)
+        return result
 
     def _pending_turn(self, run_key, messages):
         self._cursor_trusted = True
@@ -1487,13 +1879,6 @@ class DesktopSession:
                     or not self._session_current
                 ):
                     raise RuntimeError("The selected inspection skill changed")
-                image_files = [
-                    item
-                    for item in context.get("attachments", [])
-                    if isinstance(item, dict) and item.get("encoding") == "base64"
-                ]
-                if image_files and self._options.inspections[skill_ids[0]] == "modelViews":
-                    raise ValueError("Model views cannot be combined with an image attachment")
             skill_id = context["skillIds"][0] if len(context.get("skillIds", [])) == 1 else None
             payload["context"] = self._options.select(
                 context, workspace_id=workspace_id, skill_id=skill_id
@@ -1514,8 +1899,63 @@ class DesktopSession:
                 self._next_connect = monotonic() + _RECONNECT_INTERVAL
             raise
 
+    def cancel_startup(self):
+        """Interrupt only the offline descriptor wait, not an accepted operation."""
+        self._closing.set()
+
+    def _wake_owner(self):
+        """Wake on first use only, never on writes, denied requests or a missing optional UI."""
+        if not self._may_wake or self._closing.is_set() or self._instance["pid"] != os.getpid():
+            return False
+        if os.environ.get("DCC_BUDDY_AUTOSTART") == "1":
+            return False
+        marker = Path(__file__).with_name("linked-ui.sha256")
+        # Raw SDK users, tests and diagnostics never implicitly launch an application.
+        if os.environ.get("DCC_BUDDY_LAUNCH_DESKTOP") != "1" and not marker.is_file():
+            return False
+        self._may_wake = False
+        return request_launch(
+            self._instance["dccType"], self._instance["instanceId"], self._instance["pid"]
+        )
+
+    def _read(self):
+        port, changed = self._refresh_endpoint(allow_reconnect=True)
+        self._port = port
+        if changed:
+            self._connect(force=True)
+        elif self._grant is None:
+            self._connect()
+        return self._snapshot(changed)
+
+    def _read_after_launch(self):
+        # Runs on the bridge worker. A stale descriptor cannot send a second
+        # bootstrap to the previous owner. Re-check the live identity at _read.
+        previous = self._endpoint_identity
+        for delay in (0.04, 0.08, 0.12, 0.16) + (0.2,) * 23:
+            if self._closing.wait(delay):
+                break
+            try:
+                _, identity = desktop_endpoint(with_identity=True)
+            except FileNotFoundError:
+                continue
+            if identity == previous:
+                continue
+            try:
+                return self._read()
+            except (FileNotFoundError, ConnectionRefusedError):
+                self._clear_authorization(notify=False)
+            except _DesktopRejected as error:
+                if self._grant is not None or error.status not in (409, 503):
+                    raise
+                # The new Desktop is listening before the Gateway is ready.
+                # Only a definitively rejected bootstrap may be tried again.
+                self._next_connect = 0
+        raise RuntimeError("Waiting for DCC Buddy Desktop")
+
     def _dispatch(self, intent):
         action = intent["type"]
+        if action == "workbenchInput":
+            return self._workbench_input(intent)
         if action == "progress":
             return self._progress(intent)
         if action == "dictation":
@@ -1527,17 +1967,11 @@ class DesktopSession:
                 self._active_run.pop("canSubmitInput", None)
             self._options = None
             try:
-                port, generation_changed = self._refresh_endpoint(allow_reconnect=True)
-                if port != self._port:
-                    self._port = port
-                if generation_changed or self._grant is None:
-                    if generation_changed:
-                        self._connect(force=True)
-                    else:
-                        self._connect()
-                return self._snapshot(generation_changed)
-            except ConnectionRefusedError:
+                return self._read()
+            except (FileNotFoundError, ConnectionRefusedError):
                 self._clear_authorization(notify=False)
+                if self._wake_owner():
+                    return self._read_after_launch()
                 _start_packaged_service()
                 raise
             except (OSError, http.client.HTTPException):
@@ -1577,6 +2011,10 @@ class DesktopSession:
             self._refresh_run = None
             return result
         payload = {key: value for key, value in intent.items() if key != "type"}
+        if action in ("createSession", "openSession"):
+            self.stop_workbench_input()
+            if self._grant is None:
+                raise RuntimeError("The Assistant is disconnected")
         response = self._post(_ACTIONS[action], payload)
         self._options = None
         if action == "cancel":
@@ -1617,6 +2055,9 @@ class DesktopSession:
             self._partial_reply = ""
 
     def close(self):
+        self.cancel_startup()
+        self.stop_workbench_input()
+        self._workbench_check = None
         if self._grant is None:
             self._dictation_recording = None
             self._dictation_session = None

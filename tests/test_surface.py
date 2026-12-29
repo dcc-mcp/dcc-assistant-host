@@ -10,6 +10,22 @@ from dcc_assistant_host import surface
 
 
 class TestSurface(unittest.TestCase):
+    def test_navigation_requests_one_fast_tick_then_returns_to_bounded_retries(self):
+        view = Mock(current_url=surface.assistant_entry_url(), is_loading=False)
+        timer = Mock()
+        context = Mock(return_value=SimpleNamespace(instance_id=None))
+        panel = surface.AssistantSurface(view, timer, context)
+        self.addCleanup(panel.close)
+        panel.host_shown()
+        timer.return_value.start.assert_called_with(1)
+        panel._start_navigation()
+        panel._finish_navigation(True)
+        context.assert_not_called()
+        timer.return_value.start.assert_called_with(1)
+        panel._attach()
+        context.assert_called_once_with()
+        timer.return_value.start.assert_called_with(500)
+
     def test_document_challenge_uses_the_same_core_url_on_each_platform(self):
         for platform in ("win32", "darwin", "linux"):
             with patch.object(sys, "platform", platform):

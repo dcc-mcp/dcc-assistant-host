@@ -194,6 +194,9 @@ def web_release(archive, web_sha256=None):
         motion_archive.WORKSPACE,
         motion_archive.UNIFIED,
         motion_archive.LINKED,
+        motion_archive.FOCUS,
+        motion_archive.WORKBENCH,
+        motion_archive.RECONNECT,
     ):
         if archive.name == candidate.filename:
             if web_sha256 != candidate.sha256:
