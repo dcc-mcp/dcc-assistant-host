@@ -35,5 +35,8 @@ switch ($HostName) {
     "unreal" { Add-BuddyProcessPath "UE_PYTHONPATH" $modules }
 }
 $env:DCC_BUDDY_AUTOSTART = if ($Mode -eq "Standalone") { "1" } else { "0" }
+if ($Mode -eq "Desktop" -and $env:DCC_BUDDY_LAUNCH_DESKTOP -ne "0") {
+    $env:DCC_BUDDY_LAUNCH_DESKTOP = "1"
+}
 Write-Output "Start $HostName from this terminal. Run the following file on its UI thread."
 Write-Output $entry

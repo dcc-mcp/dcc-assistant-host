@@ -1,5 +1,6 @@
 """Offline AuroraView tests using synthetic Git blobs and inert, unsigned wheel bytes."""
 
+import json
 import os
 import stat
 import sys
@@ -91,6 +92,10 @@ class AuroraViewRuntimeTests(unittest.TestCase):
     def test_preserves_native_license_dependencies_and_regenerates_record(self):
         result = self.stage()
         manifest = av.verify(self.dest, result["manifest_sha256"])
+        with self.assertRaisesRegex(ValueError, "identity"):
+            av.verify(
+                self.dest, result["manifest_sha256"], target_python="3.7", require_official=True
+            )
         self.assertEqual(manifest["source"]["commit"], av.PR)
         self.assertEqual(manifest["source"]["pull_requests"], [580, 582])
         self.assertEqual(set(manifest["source"]["files"]), {"python/" + name for name in av.PATCH})
@@ -181,6 +186,150 @@ class AuroraViewRuntimeTests(unittest.TestCase):
         (self.dest / "python" / av.NATIVE).write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "mismatch"):
             av.verify(self.dest, pin)
+
+
+class OfficialRuntimeTests(unittest.TestCase):
+    """Pin inert fixtures separately from the legacy Git-overlay fixtures."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.dest = self.root / "private 运行库"
+        self.api = (
+            b"from .packages import register_host_package\n"
+            b"from .hosts import QtHostAdapterMixin\n"
+            b"raise AssertionError('never import wheel code')\n"
+        )
+        self.pins = {}
+        pins = patch.object(av.official, "WHEELS", self.pins)
+        pins.start()
+        self.addCleanup(pins.stop)
+
+    def pack(self, tag=av.shared.CP37, *, declared=None, api=None, native=NATIVE):
+        release = av.official
+        files = {
+            av.NATIVE: native,
+            "auroraview/__init__.py": b"raise AssertionError('no imports')",
+            "auroraview/adapter/__init__.py": self.api if api is None else api,
+            release.DIST + "licenses/LICENSE": LICENSE,
+            release.DIST + "METADATA": b"Name: auroraview\nVersion: 0.5.24\n",
+            release.DIST + "WHEEL": f"Root-Is-Purelib: false\nTag: {declared or tag}\n".encode(),
+        }
+        files[release.RECORD] = fixture_record(files, release.RECORD)
+        path = self.root / f"auroraview-0.5.24-{tag}.whl"
+        with zipfile.ZipFile(path, "w") as wheel:
+            for name, data in sorted(files.items()):
+                wheel.writestr(name, data)
+        raw = path.read_bytes()
+        layout = digest(b"\0".join(sorted(name.encode() for name in files)))
+        override = patch.object(release, "LAYOUT", layout)
+        override.start()
+        self.addCleanup(override.stop)
+        inventory = av.shared._inventory({"python/" + k: v for k, v in files.items()})
+        self.pins[tag] = release.Pin(
+            1,
+            len(raw),
+            digest(raw),
+            digest(native),
+            digest(files[release.RECORD]),
+            digest(av.shared._json(inventory)),
+        )
+        return path
+
+    def test_no_git_no_overlay_and_vendor_bytes_are_preserved(self):
+        for target, tag in (
+            ("3.7", av.shared.CP37),
+            ("3.8", av.shared.ABI3),
+            ("3.14", av.shared.ABI3),
+        ):
+            wheel = self.pack(tag)
+            root = self.root / target
+            with patch.object(av, "_read_revision", side_effect=AssertionError("Git forbidden")):
+                report = av.stage_official(wheel, target, root)
+            pin = report["manifest_sha256"]
+            manifest = av.verify(root, pin, target_python=target, require_official=True)
+            self.assertEqual(manifest["target"]["tag"], tag)
+            self.assertEqual(manifest["local_version"], "0.5.24")
+            self.assertNotIn("source", manifest)
+            with zipfile.ZipFile(wheel) as package:
+                for name in package.namelist():
+                    self.assertEqual((root / "python" / name).read_bytes(), package.read(name))
+            with self.assertRaisesRegex(ValueError, "new private"):
+                av.stage_official(wheel, target, root)
+            with self.assertRaisesRegex(ValueError, "target mismatch"):
+                av.verify(root, pin, target_python="3.11")
+            with self.assertRaisesRegex(ValueError, "target is required"):
+                av.verify(root, pin, require_official=True)
+
+    def test_wrong_abi_or_same_size_corruption_rejected_before_zip(self):
+        wheel = self.pack()
+        with patch.object(zipfile, "ZipFile", side_effect=AssertionError("untrusted archive")):
+            for target in ("3.6", "3.8", "3.13t", "3.15"):
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    av.stage_official(wheel, target, self.dest)
+            wheel.write_bytes(b"!" + wheel.read_bytes()[1:])
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                av.stage_official(wheel, "3.7", self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_wrong_metadata_architecture_or_missing_adapter_is_refused(self):
+        for options, reason in (
+            ({"declared": av.shared.ABI3}, "native tag"),
+            ({"native": NATIVE.replace(b"\x64\x86", b"\x4c\x01")}, "AMD64"),
+            ({"api": b"# register_host_package\n__all__ = ['QtHostAdapterMixin']"}, "adapter APIs"),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, reason):
+                av.stage_official(self.pack(**options), "3.7", self.dest)
+            self.assertFalse(self.dest.exists())
+
+    def test_changed_file_and_rehashed_manifest_do_not_override_release(self):
+        report = av.stage_official(self.pack(), "3.7", self.dest)
+        original = report["manifest_sha256"]
+        path = self.dest / av.shared.MANIFEST
+        manifest = json.loads(path.read_bytes())
+        manifest["target"]["tag"] = av.shared.ABI3
+        path.write_bytes(av.shared._json(manifest))
+        with self.assertRaisesRegex(ValueError, "Manifest SHA"):
+            av.verify(self.dest, original)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            av.verify(self.dest, digest(path.read_bytes()))
+        manifest["target"]["tag"] = av.shared.CP37
+        name = "python/" + av.NATIVE
+        changed = b"!" + NATIVE[1:]
+        (self.dest / name).write_bytes(changed)
+        manifest["files"][name]["sha256"] = digest(changed)
+        path.write_bytes(av.shared._json(manifest))
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            av.verify(self.dest, digest(path.read_bytes()))
+
+
+class ReleaseContractTests(unittest.TestCase):
+    def test_target_table_and_release_commit_match_the_sdk_lock(self):
+        lock = json.loads((ROOT / "integration-lock.json").read_bytes())
+        core = lock["native"]["auroraview-core"]
+        self.assertEqual((av.official.TAG, av.official.COMMIT), (core["tag"], core["revision"]))
+        self.assertEqual(av.shared.TARGETS, av.official.TARGETS)
+        self.assertEqual(set(av.official.WHEELS), {av.shared.CP37, av.shared.ABI3})
+
+    @unittest.skipUnless(os.environ.get("DCC_BUDDY_TEST_AV_WHEEL_DIR"), "no official wheelhouse")
+    def test_official_windows_wheels(self):
+        root = Path(os.environ["DCC_BUDDY_TEST_AV_WHEEL_DIR"])
+        for version, tag in (("3.7", av.shared.CP37), ("3.8", av.shared.ABI3)):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                wheel = root / f"auroraview-0.5.24-{tag}.whl"
+                dest = Path(tmp).resolve() / "verified"
+                report = av.stage_official(wheel, version, dest)
+                self.assertEqual(report["files"], 140)
+                av.verify(
+                    dest, report["manifest_sha256"], target_python=version, require_official=True
+                )
+                self.assertEqual(
+                    av.official.installed_tag(
+                        lambda name, size: av.shared._read(dest / "python" / name, size)
+                    ),
+                    tag,
+                )
 
 
 if __name__ == "__main__":

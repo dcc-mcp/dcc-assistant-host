@@ -16,6 +16,7 @@ if __name__ == "__main__":
         sys.path[:] = [p for p in sys.path if p.replace("\\", "/").rstrip("/") in _trusted]
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -37,6 +38,33 @@ SERVICE_MARKER = NATIVE + "/.service-sha256"
 WEB = "python/dcc_assistant_host/_web/"
 ENTRY = WEB + "index.html"
 MARKER = WEB + ".release-sha256"
+SDK = "python/dcc_assistant_host/"
+LINKED_CHANNEL = "dcc-buddy/linked-ui/v1"
+LINKED_MARKER = SDK + "linked-ui.sha256"
+PREWARM = "launch/prewarm_desktop_ui.py"
+LINKED_HOSTS = {
+    "maya": (
+        "maya_assistant",
+        "host.py",
+        "plug_ins/maya_ai_assistant_plugin.py",
+        "surface.py",
+        "context.py",
+        "bundle.py",
+    ),
+    "houdini": ("houdini_assistant", "_host.py"),
+    "3dsmax": ("max_assistant", "_host.py"),
+}
+WORKER_MODULES = (
+    "__init__",
+    "installer",
+    "desktop_ui",
+    "desktop",
+    "launch_protocol",
+    "context",
+    "run_input",
+    "motion_archive",
+    "bundle",
+)
 CACHE = "__pycache__"
 DEVICE = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", re.I)
 INVALID = re.compile(r'[<>:"\\|?*]')
@@ -340,6 +368,153 @@ def _check_service(meta, files):
     )
 
 
+def _web_assets(source, web):
+    """Read only the two static declarations. Never import an inspected SDK."""
+    try:
+        tree = ast.parse(source)
+        declarations = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.AnnAssign):
+                targets = [stmt.target]
+            elif isinstance(stmt, ast.Assign):
+                targets = stmt.targets
+            else:
+                continue
+            for target in targets:
+                key = getattr(target, "id", "")
+                if key in {"PIN", "_ASSETS"}:
+                    _require(key not in declarations, "Duplicate SDK web declaration")
+                    declarations[key] = stmt.value
+        pin = declarations.get("PIN")
+        assets = declarations.get("_ASSETS")
+        _require(
+            isinstance(pin, ast.Call)
+            and getattr(pin.func, "id", "") == "Release"
+            and not pin.keywords
+            and len(pin.args) == 2
+            and isinstance(assets, ast.Dict),
+            "Expected a statically pinned SDK",
+        )
+        version, digest = map(ast.literal_eval, pin.args)
+        files = ast.literal_eval(assets)
+    except (SyntaxError, TypeError) as error:
+        raise ValueError("Invalid SDK web declarations") from error
+    _require(
+        isinstance(version, str)
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+        and web == {"version": version, "sha256": _digest(digest)}
+        and digest == web["sha256"],
+        "SDK and manifest web pins disagree",
+    )
+    _require(
+        len(assets.keys) == len(files) <= 512
+        and {"host.js", "index.html"} <= set(files)
+        and all(isinstance(k, str) and _digest(v) == v for k, v in files.items()),
+        "Invalid SDK web inventory",
+    )
+    _inventory(files)
+    return files
+
+
+def _linked_layout(hosts):
+    """Allow only the Qt entry points that consume the shared pinned asset tree."""
+    _require(
+        isinstance(hosts, list)
+        and hosts
+        and all(isinstance(h, str) for h in hosts)
+        and sorted(set(hosts)) == hosts
+        and set(hosts) <= LINKED_HOSTS.keys(),
+        "Unsupported linked host selection",
+    )
+    required = {"installer.py", LINKED_MARKER, PREWARM, "launch/entry.py"}
+    for module in WORKER_MODULES + ("surface", "web_bridge", "qt_assistant_panel", "qt_layout"):
+        required.add(SDK + module + ".py")
+    distributions = {"dcc-assistant-host", "dcc-assistant-web"}
+    adapters = []
+    for host in hosts:
+        package, *modules = LINKED_HOSTS[host]
+        required.add("launch/open_" + host + ".py")
+        required.add("python/" + package + "/__init__.py")
+        required.update("python/" + package + "/" + name for name in modules)
+        adapter = "python/auroraview_" + host + "/"
+        # Keep the pure-Python modules that the selected host imports, including
+        # version-specific helpers such as maya_assistant.diagnostics.
+        adapters.extend((adapter, "python/" + package + "/"))
+        required.update({adapter + "__init__.py", adapter + "frontend.py"})
+        distributions.update({host + "-assistant", "auroraview-" + host})
+    required.update("licenses/" + dist + "/LICENSE" for dist in distributions)
+    required.update(
+        {
+            "licenses/dcc-assistant-web/NOTICE",
+            "licenses/dcc-assistant-web/legal/THIRD-PARTY-NOTICES.txt",
+        }
+    )
+    optional = {"licenses/" + dist + "/NOTICE" for dist in distributions}
+    # Earlier portable kits predate the Desktop frame-input channel.
+    optional.add(SDK + "workbench_input.py")
+    optional.update(
+        "licenses/dcc-assistant-web/" + name
+        for name in (
+            "TRADEMARKS.md",
+            "legal/agent-ui-LICENSE",
+            "legal/DCC-Buddy-host-sources.md",
+        )
+    )
+    return required, optional, tuple(adapters)
+
+
+def _linked_files(hosts, names):
+    required, optional, adapters = _linked_layout(hosts)
+    selected = required | (optional & set(names))
+    for name in names:
+        if name.startswith(adapters) and re.fullmatch(
+            r"[a-zA-Z_][a-zA-Z_0-9]*\.py", name.split("/", 2)[2]
+        ):
+            selected.add(name)
+    return selected
+
+
+def _check_linked(meta, files):
+    _require(
+        set(meta)
+        == {
+            "channel",
+            "version",
+            "web",
+            "service",
+            "hosts",
+            "files",
+            "source_manifest_sha256",
+            "assets_sha256",
+        },
+        "Invalid linked manifest fields",
+    )
+    _digest(meta["source_manifest_sha256"])
+    _digest(meta["assets_sha256"])
+    _require(
+        isinstance(meta["version"], str)
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", meta["version"]),
+        "Invalid linked SDK version",
+    )
+    _require(
+        meta["service"] is None and isinstance(meta["web"], dict),
+        "Linked packages require Desktop and a pinned web release",
+    )
+    _require(set(files) == _linked_files(meta["hosts"], files), "Invalid linked package contents")
+    if meta["web"].get("version") in ("0.1.8", "0.1.9"):
+        _require(SDK + "workbench_input.py" in files, "Missing workbench input module")
+    _require(files["installer.py"] == files[SDK + "installer.py"], "Inconsistent installer copies")
+    digest = _digest(meta["web"].get("sha256"))
+    marker = (digest + "\n").encode("ascii")
+    _require(
+        files[LINKED_MARKER] == hashlib.sha256(marker).hexdigest(), "Inconsistent linked web marker"
+    )
+
+
+def _assets_digest(assets):
+    return hashlib.sha256(json.dumps(assets, sort_keys=True).encode("ascii")).hexdigest()
+
+
 def _check_names(folder, actual, expected):
     difference = actual ^ expected
     _require(
@@ -381,12 +556,21 @@ class Package:
         self.files = {MANIFEST: self.pin}
         self.files.update((name, _digest(pin)) for name, pin in files.items())
         self.directories = _inventory(self.files)
-        _require(ENTRY in files, "Missing DCC Buddy web entry")
+        self.meta = meta
+        self.linked = meta.get("channel") == LINKED_CHANNEL
+        if self.linked:
+            _check_linked(meta, files)
+        else:
+            _require(ENTRY in files, "Missing DCC Buddy web entry")
+            _require(LINKED_MARKER not in files, "Unexpected linked web marker")
         _check_service(meta, self.files)
         self.web_pin = None
         if "web" in meta:
             web = meta["web"]
-            _require(isinstance(web, dict) and MARKER in files, "Missing web release marker")
+            _require(
+                isinstance(web, dict) and (self.linked or MARKER in files),
+                "Missing web release marker",
+            )
             self.web_pin = _digest(web.get("sha256"))
 
     def _cache(self, relative, names):
@@ -435,7 +619,15 @@ class Package:
             size = _transfer(self.root / name, expected, target / name if target else None, undo)
             if name in (ENTRY, SERVICE):
                 _require(size, "Empty service or web entry: " + name)
-        if self.web_pin:
+        if self.linked:
+            assets = _web_assets(
+                _read(self.root / (SDK + "bundle.py"), 1024 * 1024), self.meta["web"]
+            )
+            _require(
+                _assets_digest(assets) == self.meta["assets_sha256"],
+                "Linked web inventory mismatch",
+            )
+        elif self.web_pin:
             marker = _read(self.root / MARKER, 128).decode("ascii").strip()
             _require(marker == self.web_pin, "Inconsistent web release marker")
         if changing:
@@ -597,6 +789,43 @@ def _uninstall(prefix, slots):
     prefix.rmdir()
 
 
+def _warm_linked(prefix, pin):
+    """After a trusted install only, isolate the worker from DCCs and existing bytecode."""
+    import subprocess
+    import tempfile
+
+    if not sys.executable or not re.fullmatch(
+        r"python(?:[0-9.]+)?(?:\.exe)?", Path(sys.executable).name, re.I
+    ):
+        return False
+    package = verified_current(prefix, pin)
+    _require(package.linked, "Expected linked installation")
+    try:
+        with tempfile.TemporaryDirectory(prefix="dcc-buddy-warm-") as scratch, ExitStack() as undo:
+            root = Path(scratch)
+            sdk = root / "dcc_assistant_host"
+            _mkdir_private(sdk)
+            for module in WORKER_MODULES:
+                name = module + ".py"
+                path = SDK + name
+                _transfer(package.root / path, package.files[path], sdk / name, undo)
+            script = root / "prewarm.py"
+            _transfer(package.root / PREWARM, package.files[PREWARM], script, undo)
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", str(script), "--sdk-root", str(root)],
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=35,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return result.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # The validated slot is already committed. The host can retry independently.
+        return False
+
+
 def _run(args):
     installing = args.command == "install"
     prefix, exists = _local_directory(args.prefix, allow_new=installing)
@@ -641,6 +870,11 @@ def _run(args):
         result["cache_files"] = sum(
             len(items) for slot in caches.values() for items in slot.values()
         )
+    if installing and package.linked:
+        ready = _warm_linked(prefix, package.pin)
+        result["desktop_ui"] = "ready" if ready else "pending"
+        if not ready:
+            result["hint"] = "Open a panel to connect, or start the matching DCC Buddy Desktop."
     return result
 
 

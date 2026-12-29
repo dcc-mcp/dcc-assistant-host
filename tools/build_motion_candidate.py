@@ -45,7 +45,7 @@ def _prepare_sdk(scratch, hashes):
     for folder in ("docs", "launch"):
         shutil.copytree(ROOT / folder, sdk / folder, ignore=shutil.ignore_patterns("__pycache__"))
     (sdk / "tools").mkdir()
-    for tool in ("build_kit.py", "stage_web.py"):
+    for tool in ("build_kit.py", "stage_web.py", "check_environment.py", "auroraview_release.py"):
         shutil.copyfile(ROOT / "tools" / tool, sdk / "tools" / tool)
     shutil.copyfile(ROOT / "motion-candidate.lock.json", sdk / "motion-candidate.lock.json")
 

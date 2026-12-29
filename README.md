@@ -27,7 +27,7 @@ The Python SDK supports Python 3.7+. Importing it never loads a DCC, Qt or Auror
 
 [Build a kit from pinned commits](docs/build.md#build-from-the-source-lock) with `python -I tools/build_workspace.py --fetch --output dcc-buddy.zip` from a prepared build environment. Select one host with `--host maya` or omit it to include all five. For a prepared local release, use the [offline installation instructions](docs/installer.md) with a verified kit. Install a compatible DCC-MCP adapter and the native AuroraView components for your host. The Python SDK wheel by itself does not include the Windows service or a model runtime. Unstaged source wheels leave the panel disconnected until an approved web bundle is present.
 
-- For a linked session, start the matching Windows Desktop. Isolated test sessions and older compatible clients require `DCC_BUDDY_EMBEDDED_ASSISTANT=1`. Use `0` to disable the local broker.
+- A [linked panel](docs/desktop-ui.md) can wake the matching Windows Desktop using the [installed launch protocol](docs/desktop-launch-protocol.zh-CN.md). Set `DCC_BUDDY_LAUNCH_DESKTOP=0` to start Desktop manually. Isolated test sessions and older compatible clients require `DCC_BUDDY_EMBEDDED_ASSISTANT=1`. Use `0` to disable the local broker.
 - Run the [offline environment check](docs/quickstart.md#inspect-an-installation) to verify the installed files and locate missing native dependencies.
 - For use inside a DCC without the desktop window, set `DCC_BUDDY_AUTOSTART=1` for that DCC process and install the packaged service. A read can start it when the descriptor is missing. Repeated reads in one host share a launch attempt.
 

@@ -1,4 +1,93 @@
-# Stage AuroraView for Maya and 3ds Max on Windows x64
+# Stage AuroraView for DCC Buddy on Windows x64
+
+## Current release for the 0.1.6 kit
+
+Use the unmodified [AuroraView 0.5.24 release](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.24).
+Maya and Houdini need both `register_host_package` and `QtHostAdapterMixin`
+from `auroraview.adapter`. A previous panel can report a QtPy import failure
+when an older AuroraView package shadows those exports. Check the first
+AuroraView package in the host's search path before reinstalling Qt.
+
+The [verified release commit](https://github.com/try-auroraview/auroraview/commit/c73ff37981246df40415fd87b4817b2f661115ca)
+matches the SDK's `native.auroraview-core` lock. The tag has no GitHub
+release attestation. The wheel pins come from the individual GitHub release
+asset digests and the official `SHA256SUMS` file, whose SHA-256 is
+`31bef55569fbdfba2b5948814b81821a57e05021e0fb508d573baebd37bf3982`.
+The offline tool checks fixed values from the SDK. A checksum file next to
+a wheel cannot override them.
+
+| Host CPython x64 | Official wheel | SHA-256 |
+| --- | --- | --- |
+| 3.7 | `auroraview-0.5.24-cp37-cp37m-win_amd64.whl` | `9c30624f80f04c80356bddf8910db01840d4eb04704a1ce3b350aad47ac43677` |
+| 3.8 through 3.14, regular GIL builds | `auroraview-0.5.24-cp38-abi3-win_amd64.whl` | `c71b4d3ffcdb4a8b4d6dc5f13b424d047c207428652488819816a2e6d0107f19` |
+
+### Stage and verify the official wheel
+
+Run the following in PowerShell from the trusted SDK checkout. Use the
+editor's exact Python minor version, independently of the builder's Python.
+The example targets Maya 2022 in Python 3 mode. For Maya 2024 use `3.10`
+with its regular Win64 CPython. Confirm the Python version for custom hosts.
+Choose an absent destination under a private, existing local parent.
+
+```powershell
+$target = '3.7'
+$tag = if ($target -eq '3.7') { 'cp37-cp37m' } else { 'cp38-abi3' }
+$name = "auroraview-0.5.24-$tag-win_amd64.whl"
+$wheelhouse = Join-Path $env:LOCALAPPDATA 'DCC-Buddy-wheelhouse'
+$runtime = Join-Path $env:LOCALAPPDATA "DCC-Buddy-AV-0.5.24-py$target"
+# Skip the next two lines when the exact wheel is already available offline.
+gh release download auroraview-v0.5.24 --repo try-auroraview/auroraview --pattern $name --dir $wheelhouse
+if ($LASTEXITCODE) { throw 'Release download failed' }
+$wheel = Join-Path $wheelhouse $name
+$report = python -I -S -B tools/stage_auroraview_runtime.py stage --official --wheel $wheel --target-python $target --output $runtime
+if ($LASTEXITCODE) { throw 'Runtime staging failed' }
+$digest = ($report | ConvertFrom-Json).manifest_sha256
+python -I -S -B tools/stage_auroraview_runtime.py verify --official --root $runtime --target-python $target --manifest-sha256 $digest
+if ($LASTEXITCODE) { throw 'Runtime verification failed' }
+```
+
+Save the manifest digest separately. Reuse that trusted digest when verifying
+the staged tree. An official stage preserves all 140 files under `python/`,
+including the native extension, original distribution metadata, license,
+SBOM and RECORD. It requires no Git clone, overlay, network or module import.
+The release inventory and native DLL are independently pinned. The verifier
+rejects changed files, added files, links and a different declared target,
+including another minor version that uses the same ABI3 wheel.
+
+### Check search order before starting the editor
+
+Use the SDK checkout's checker for kits built before this check was added.
+Supply the exact kit manifest SHA-256 from the trusted build receipt. It is
+distinct from the runtime manifest digest. List module roots in the order the
+editor will use them after the kit's own Python directory. Pass extra roots
+for QtPy, the host's PySide binding and other dependencies when appropriate.
+
+```powershell
+$kit = Join-Path $env:LOCALAPPDATA 'DCC-Buddy\current'
+$kitDigest = Read-Host 'Trusted kit manifest SHA-256'
+$avPython = Join-Path $runtime 'python'
+python -I -S -B tools/check_environment.py --kit $kit --manifest-sha256 $kitDigest --host maya --mode desktop --target-python $target --module-root $avPython --require-auroraview 0.5.24
+if ($LASTEXITCODE) { throw 'Inspect the AuroraView compatibility result before opening the panel' }
+```
+
+The strict check requires the first AuroraView package to match the official
+RECORD, every listed file and the target ABI. It reports `missing_adapter_apis`
+with the missing exports, `wrong_abi` for a different Python ABI, or
+`unverified_release` for an unknown or modified installation. The QtPy and
+PySide fields report file presence separately. This check never loads a DLL,
+opens a view or contacts Desktop. `runtimeVerified` stays false.
+
+Use `$avPython` ahead of any old AuroraView directory in the launcher's
+process-local environment, before the first AuroraView import. Keep QtPy and
+the host-provided PySide binding separate. Disable bytecode writes for the
+staged directory. The CPython 3.7 support dependency is described below.
+The Unreal native plugin has its own runtime and does not use this Python check.
+
+To exercise both original wheels in the offline tests, set
+`DCC_BUDDY_TEST_AV_WHEEL_DIR` to their common folder and run
+`python -I -S -B tests/test_auroraview_runtime.py -v`.
+
+## Legacy Qt overlay for earlier kits
 
 The private runtime `0.5.17+buddy.623765c8d3b1` combines the official
 [AuroraView 0.5.17 wheel](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.17)
@@ -7,7 +96,7 @@ and [PR #582](https://github.com/try-auroraview/auroraview/pull/582).
 The native extension still reports `0.5.17`. This is a local test deployment.
 No replacement wheel is built or published.
 
-## Offline inputs
+### Legacy offline inputs
 
 Run from a trusted SDK checkout. Keep both staging scripts under `tools/`
 and the private directory helper in `src/dcc_assistant_host/installer.py`.
@@ -45,7 +134,7 @@ git -C .\sources\auroraview cat-file -t 623765c8d3b135501670a27f0909ce4db2c5c24e
 gh release download auroraview-v0.5.17 --repo try-auroraview/auroraview --pattern 'auroraview-0.5.17-*-win_amd64.whl' --dir .\wheelhouse
 ```
 
-## Stage and verify
+### Stage and verify the legacy overlay
 
 From the SDK repository root in PowerShell, adjust the paths to your inputs.
 For CPython 3.7 select the other wheel and change both the output and target.

@@ -77,6 +77,10 @@ class KitTests(unittest.TestCase):
             config = json.loads(manifest)
             self.assertIsNone(config["service"])
             self.assertIn("launch/open_maya.py", config["files"])
+            for tool in ("check_environment.py", "auroraview_release.py"):
+                self.assertEqual(
+                    pack.read("DCC-Buddy/launch/" + tool), (ROOT / "tools" / tool).read_bytes()
+                )
             self.assertNotIn("launch/open_unreal.py", config["files"])
             self.assertNotIn(build.NATIVE + build.SERVICE, config["files"])
             for key, value in config["files"].items():

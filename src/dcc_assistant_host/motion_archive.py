@@ -38,6 +38,22 @@ LINKED = bundle.Release("0.1.6", "a2ac5e8b8977a4d7b725f7b0d23a842dea64330e5878e9
 LINKED_SIZE = 19_887_579
 LINKED_MEMBERS = 112
 LINKED_EXPANDED = 21_773_274
+FOCUS = bundle.Release("0.1.7", "e0e6b2c33a9afd1be4de3e3f3cd2180939fb0ac97b01d63f7a593f7025c50d2c")
+FOCUS_SIZE = 19_899_875
+FOCUS_MEMBERS = 112
+FOCUS_EXPANDED = 21_816_988
+WORKBENCH = bundle.Release(
+    "0.1.8", "976abd481dcc66cc652efa49401c74e8172f28f460f4f34f392b7a000e924e30"
+)
+WORKBENCH_SIZE = 19_907_723
+WORKBENCH_MEMBERS = 112
+WORKBENCH_EXPANDED = 21_843_167
+RECONNECT = bundle.Release(
+    "0.1.9", "9c428e08c660a0ed0952e525ff530ca19ea87f9d583ca8ff61232651e645c6fe"
+)
+RECONNECT_SIZE = 19_908_080
+RECONNECT_MEMBERS = 112
+RECONNECT_EXPANDED = 21_844_254
 _DEVICE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
 
 
@@ -122,6 +138,22 @@ def _build_linked_files(archive):
     return _verified_files(archive, LINKED, LINKED_SIZE, LINKED_MEMBERS, LINKED_EXPANDED)
 
 
+def _build_focus_files(archive):
+    return _verified_files(archive, FOCUS, FOCUS_SIZE, FOCUS_MEMBERS, FOCUS_EXPANDED)
+
+
+def _build_workbench_files(archive):
+    return _verified_files(
+        archive, WORKBENCH, WORKBENCH_SIZE, WORKBENCH_MEMBERS, WORKBENCH_EXPANDED
+    )
+
+
+def _build_reconnect_files(archive):
+    return _verified_files(
+        archive, RECONNECT, RECONNECT_SIZE, RECONNECT_MEMBERS, RECONNECT_EXPANDED
+    )
+
+
 def read_pinned(archive, release):
     """Require both the installed release and its verified asset inventory."""
     if release is not bundle.PIN or type(release) is not bundle.Release:
@@ -134,6 +166,12 @@ def read_pinned(archive, release):
         files = _build_workspace_files(archive)
     elif release == LINKED:
         files = _build_linked_files(archive)
+    elif release == FOCUS:
+        files = _build_focus_files(archive)
+    elif release == WORKBENCH:
+        files = _build_workbench_files(archive)
+    elif release == RECONNECT:
+        files = _build_reconnect_files(archive)
     elif release == UNIFIED:
         files = _build_unified_files(archive)
     else:

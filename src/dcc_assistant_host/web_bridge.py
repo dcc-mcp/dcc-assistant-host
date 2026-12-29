@@ -6,15 +6,18 @@ import re
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from time import monotonic
+from typing import NamedTuple
 from uuid import uuid4
 
-from . import run_input
+from . import desktop, run_input
 from .context import SUPPORTED_HOSTS, UnconfirmedHandoff, canonical_id
 
 _FIELDS = {
     "read": (),
     "postRunInput": (),
+    "workbenchInput": (),
     "progress": ("sessionId", "runKey"),
     "dictation": ("action", "sessionId", "recordingId"),
     "chooseWorkspace": ("sessionId",),
@@ -27,6 +30,7 @@ _FIELDS = {
 }
 _LOG = logging.getLogger(__name__)
 _MAX_OUTSTANDING = 4
+_BASE64_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 _COLLECT_TIMEOUT = 65.0
 _SUPERSEDED_READ_AGE = 3.0
 _DICTATION_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
@@ -96,6 +100,32 @@ _BOOTSTRAP = r"""
   const chooseWorkspace = sessionId => invoke({type: 'chooseWorkspace', sessionId});
   const clearWorkspace = (sessionId, workspaceId) =>
     invoke({type: 'clearWorkspace', sessionId, workspaceId});
+  const workbenchInput = async request => {
+    if (window.top !== window || !request || typeof request !== 'object' || Array.isArray(request))
+      throw new Error('Workbench input is unavailable');
+    const wire = {...request};
+    const keys = ['version', 'port', 'webSha256', 'frameId', 'action'];
+    if (['start', 'read', 'finish', 'cancel'].includes(wire.action)) keys.push('recordingId');
+    else if (wire.action !== 'pickFolder' && wire.action !== 'capabilities')
+      throw new Error('Invalid workbench action');
+    if (wire.action === 'start') keys.push('language');
+    if (Object.keys(wire).length !== keys.length ||
+        !keys.every(key => Object.prototype.hasOwnProperty.call(wire, key)
+          && typeof wire[key] === (key === 'port' || key === 'version' ? 'number' : 'string')))
+      throw new Error('Invalid workbench fields');
+    // The reviewed parent checks the originating frame and trusted MessagePort.
+    // Sample activation before crossing the asynchronous native boundary.
+    if (wire.action === 'pickFolder' || wire.action === 'start') {
+      const frame = document.activeElement;
+      if (document.visibilityState !== 'visible' || !document.hasFocus()
+          || navigator.userActivation?.isActive !== true || frame?.tagName !== 'IFRAME'
+          || new URL(frame.src).origin !== new URL('http://127.0.0.1:' + wire.port).origin)
+        throw new Error('Workbench input requires a focused user action');
+    }
+    const value = await invoke({type: 'workbenchInput', request: wire});
+    if (window.location.href !== entry) throw new Error('Assistant document changed');
+    return value;
+  };
   const dictation = async intent => {
     if (!intent || typeof intent !== 'object' || Array.isArray(intent)
         || intent.type !== 'dictation') return null;
@@ -158,9 +188,11 @@ _BOOTSTRAP = r"""
       selectModel: (sessionId, modelId, expectedModelId) =>
         invoke({type: 'selectModel', sessionId, modelId, expectedModelId}),
       dictation,
+      WORKBENCH_INPUT_METHOD
       postRunInput: request => invoke({type: 'postRunInput', request}),
       dispatch: intent => {
         if (intent.type === 'postRunInput') throw new Error('Use the dedicated input operation');
+        if (intent.type === 'workbenchInput') throw new Error('Use the dedicated input operation');
         return invoke(intent);
       },
     }, {surface: HOST_SURFACE});
@@ -172,6 +204,39 @@ _BOOTSTRAP = r"""
   }
 })().catch(() => {});
 """
+
+
+def _send_fits(intent):
+    """Count inline images without serializing another 16 MiB on the UI thread."""
+    context = intent["context"]
+    files = context.get("attachments", [])
+    if not isinstance(files, list) or len(files) > desktop.MAX_ATTACHMENTS:
+        return False
+    remaining = desktop.MAX_COMPOSER_REQUEST
+    metadata = []
+    for file in files:
+        if not isinstance(file, dict):
+            return False
+        if file.get("encoding") == "base64":
+            data = file.get("data")
+            if not isinstance(data, str) or not 0 < len(data) <= remaining:
+                return False
+            # Each Base64 character costs exactly one unescaped JSON byte.
+            # The worker validates padding, decoded sizes and current quotas.
+            if data.encode("ascii").translate(None, _BASE64_CHARS):
+                return False
+            remaining -= len(data)
+            file = {**file, "data": ""}
+        metadata.append(file)
+    if files:
+        intent = {**intent, "context": {**context, "attachments": metadata}}
+    return len(desktop.encode_composer_request(intent)) <= remaining
+
+
+class _WorkbenchReceipt(NamedTuple):
+    document: object
+    generation: object
+    value: dict
 
 
 class WebBridge:
@@ -188,10 +253,17 @@ class WebBridge:
         ):
             raise ValueError("Expected a registered host and a current context reader")
         self._transport = transport
+        self._input_protocol = (
+            desktop.workbench_input_protocol()
+            if callable(getattr(transport, "workbench_input_generation", None))
+            and callable(getattr(transport, "stop_workbench_input", None))
+            else None
+        )
         self._read_context = read_context
         self._host_surface = host_surface
         self._requests = {}
         self._leases = {}
+        self._input_document = None
         self._lock = threading.Lock()
         self._closed = False
         self._ready = False
@@ -228,6 +300,7 @@ class WebBridge:
             .replace("INSTANCE", json.dumps(self._instance_id))
             .replace("NONCE", json.dumps(self._nonce))
             .replace("HOST_SURFACE", json.dumps(self._host_surface))
+            .replace("WORKBENCH_INPUT_METHOD", "workbenchInput," if self._input_protocol else "")
             .replace("DICTATION_UUID_RE", "^" + _DICTATION_UUID + "$")
             .replace("DICTATION_STATE_RE", "^" + _DICTATION_STATES + "$")
         )
@@ -239,10 +312,42 @@ class WebBridge:
     def _discard_document(self):
         self._ready = False
         self._nonce = secrets.token_hex(32)
+        self._discard_requests()
+
+    def _discard_requests(self):
         for request in self._requests.values():
             request.cancel()
         self._requests.clear()
         self._leases.clear()
+        self._retire_workbench()
+
+    def _retire_workbench(self):
+        if self._input_document is not None:
+            self._input_document = None
+            if not self._closed:
+                self._worker.submit(self._transport.stop_workbench_input)
+
+    def _call_registered(self, ticket, intent):
+        # A dequeued future may already be running when cancel() is called.
+        # Check only host-published state here. Never query the DCC from this worker.
+        with self._lock:
+            if ticket not in self._requests:
+                raise RuntimeError("Assistant request expired")
+        return self._transport.call(intent)
+
+    def _call_workbench(self, intent, document, generation):
+        # A queued action cannot inherit a newer grant or frame handshake.
+        if (
+            self._input_document is not document
+            or self._transport.workbench_input_generation() is not generation
+        ):
+            raise RuntimeError("Workbench input expired")
+        result = self._transport.call(intent)
+        return _WorkbenchReceipt(
+            document,
+            self._transport.workbench_input_generation(receipt=True),
+            self._input_protocol.receipt(intent["request"], result),
+        )
 
     def replace_document(self, view, url):
         """Rotate document authority while retaining the host-owned transport and worker.
@@ -253,7 +358,7 @@ class WebBridge:
         if view is None or not isinstance(url, str) or not url:
             raise ValueError("A replacement view and its exact entry URL are required")
         with self._lock:
-            if self._closed or not self._same_registration():
+            if self._closed or not self._check_registration():
                 raise RuntimeError("The current host registration is unavailable")
             if any(not read_only for _, read_only in self._leases.values()):
                 raise RuntimeError("Finish pending Assistant actions before changing views")
@@ -261,9 +366,21 @@ class WebBridge:
             self._view = view
             self._url = url
 
-    def _same_registration(self):
+    def _check_registration(self):
+        """Observe identity under the bridge lock on the host thread only."""
         context = self._read_context()
-        return context.dcc == self._host_surface and context.instance_id == self._instance_id
+        host = getattr(context, "dcc", None)
+        instance = getattr(context, "instance_id", None)
+        if host == self._host_surface and instance == self._instance_id:
+            return True
+        if self._host_surface == "maya" and host in (None, "maya") and instance in (None, ""):
+            # Maya can briefly return no identity while refreshing its cache.
+            # Keep admitted requests, but do not admit new work or disclose results.
+            self._retire_workbench()
+            return None
+        # A confirmed switch invalidates every ticket, even if the same UUID returns.
+        self._discard_requests()
+        return False
 
     def ready(self, nonce):
         with self._lock:
@@ -271,7 +388,7 @@ class WebBridge:
                 self._closed
                 or not self._can_challenge()
                 or not self._matches_nonce(nonce)
-                or not self._same_registration()
+                or not self._check_registration()
             ):
                 return False
             self._ready = True
@@ -325,6 +442,15 @@ class WebBridge:
             return None
         fields = _FIELDS[operation]
         accepted = {"type", *fields}
+        if operation == "workbenchInput":
+            if self._input_protocol is None:
+                return None
+            accepted.add("request")
+            try:
+                payload = self._input_protocol.checked_payload(intent.get("request"))
+            except ValueError:
+                return None
+            intent = {**intent, "request": payload}
         if operation == "postRunInput":
             accepted.add("request")
             try:
@@ -334,14 +460,7 @@ class WebBridge:
             # Detach nested fields before queuing work on the transport thread.
             intent = {**intent, "request": {**intent["request"], **payload}}
         if operation == "send" and "context" in intent:
-            context = intent["context"]
-            if type(context) is not dict:
-                return None
-            try:
-                context_size = len(json.dumps(context))
-            except (TypeError, ValueError, OverflowError, RecursionError):
-                return None
-            if context_size > 1600 * 1024:
+            if type(intent["context"]) is not dict:
                 return None
             accepted.add("context")
         if operation == "send" and "mode" in intent:
@@ -377,16 +496,36 @@ class WebBridge:
             for key in fields
         ):
             return None
+        if operation == "send" and "context" in intent:
+            try:
+                if not _send_fits(intent):
+                    return None
+                # Keep the queued selection independent of the caller. Immutable
+                # strings (including large images) are shared by deepcopy.
+                intent = deepcopy(intent)
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                return None
         with self._lock:
             if not self._authorized_view(nonce):
                 return None
-            if not self._same_registration():
+            if not self._check_registration():
                 return None
             self._recover_capacity(operation)
             if len(self._requests) >= _MAX_OUTSTANDING:
                 return None
             ticket = uuid4().hex
-            self._requests[ticket] = self._worker.submit(self._transport.call, dict(intent))
+            if operation == "workbenchInput":
+                generation = self._transport.workbench_input_generation()
+                if generation is None:
+                    return None
+                if self._input_document is None:
+                    self._input_document = object()
+                request = self._worker.submit(
+                    self._call_workbench, intent, self._input_document, generation
+                )
+            else:
+                request = self._worker.submit(self._call_registered, ticket, dict(intent))
+            self._requests[ticket] = request
             self._leases[ticket] = (monotonic(), operation in ("read", "progress"))
             return ticket
 
@@ -399,13 +538,29 @@ class WebBridge:
             request = self._requests.get(ticket)
             if request is None:
                 return {"status": "failed"}
+            registration = self._check_registration()
             if not request.done():
+                return {"status": "pending"}
+            if registration is False:
+                return {"status": "failed"}
+            if registration is None and monotonic() - self._leases[ticket][0] < _COLLECT_TIMEOUT:
                 return {"status": "pending"}
             del self._requests[ticket]
             del self._leases[ticket]
-        if self._same_registration():
+            if registration is None:
+                return {"status": "failed"}
             try:
-                return {"status": "ok", "value": request.result()}
+                value = request.result()
+                if isinstance(value, _WorkbenchReceipt):
+                    current = self._transport.workbench_input_generation(receipt=True)
+                    if (
+                        value.document is not self._input_document
+                        or current is None
+                        or value.generation is not current
+                    ):
+                        return {"status": "failed"}
+                    value = value.value
+                return {"status": "ok", "value": value}
             except run_input.Rejected as error:
                 return {"status": "rejected", "code": error.status}
             except UnconfirmedHandoff:
@@ -423,9 +578,9 @@ class WebBridge:
             if self._closed:
                 return
             self._closed = True
-            for request in self._requests.values():
-                request.cancel()
-            self._requests.clear()
-            self._leases.clear()
+            cancel_startup = getattr(self._transport, "cancel_startup", None)
+            if callable(cancel_startup):
+                cancel_startup()
+            self._discard_requests()
             self._worker.submit(self._transport.close)
         self._worker.shutdown(wait=False)

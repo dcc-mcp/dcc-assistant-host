@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "channel": "integration-preview",
-  "default_web_version": "0.1.6",
+  "default_web_version": "0.1.9",
   "web": {
     "repo": "dcc-mcp/dcc-assistant",
     "revision": "4ffb0219b993012e86cd180c9955167a1ae3ffde",
@@ -74,39 +74,216 @@
       "packages": {
         "unreal-assistant": {
           "repo": "dcc-mcp/unreal-assistant",
-          "revision": "98f6b812549d6154c84faed302efd2f25e00839a"
+          "revision": "ddfab8d91e00cdb286f5252f47c9c6269bb34422",
+          "version": "0.1.0"
         },
         "maya-assistant": {
           "repo": "dcc-mcp/maya-assistant",
-          "revision": "ef0e1c041628ce010bfab04054b7e82805c69a54"
+          "revision": "46d689b59a4a7eeae698081b8797a14f24ecb7bd",
+          "version": "0.1.0"
         },
         "auroraview-maya": {
           "repo": "try-auroraview/auroraview-maya",
-          "revision": "5d2cbcb29318bbfb43e4ceb9d2e41d6b52dccb8b"
+          "revision": "4d17b045a14c44e5e4c5de1ff15e80ad7f137bd2",
+          "version": "0.1.1"
         },
         "houdini-assistant": {
           "repo": "dcc-mcp/houdini-assistant",
-          "revision": "468f5bf41773fdcf775a149a2454d5415ff8f38e"
+          "revision": "85fb1a24bc2c5f55d0944e869ef3ce83f0e61b8d",
+          "version": "0.1.0"
         },
         "auroraview-houdini": {
           "repo": "try-auroraview/auroraview-houdini",
-          "revision": "90f85d5285f0b5eafb54a7c902e2983156a3b741"
+          "revision": "0f25e14add3fe1efe91ef0a63fdd7ed48f6b090c",
+          "version": "0.1.1"
         },
         "3dsmax-assistant": {
           "repo": "dcc-mcp/3dsmax-assistant",
-          "revision": "d585643816a85786fd5a8e797fe5c5f0f52c6bc8"
+          "revision": "4f774919f28268791e2a2394d71f8055815e9003",
+          "version": "0.1.0"
         },
         "auroraview-3dsmax": {
           "repo": "try-auroraview/auroraview-3dsmax",
-          "revision": "5a9d325d3fb025ead7f98290573940cf75a70a69"
+          "revision": "5a9d325d3fb025ead7f98290573940cf75a70a69",
+          "version": "0.1.2"
         },
         "blender-assistant": {
           "repo": "dcc-mcp/blender-assistant",
-          "revision": "410c2003e2d2093b8a8981045d2c736cc6fdee4f"
+          "revision": "010bbd8c794f6c8bf656e8021e7a993a5b11cdc4",
+          "version": "0.1.0"
         },
         "auroraview-blender": {
           "repo": "try-auroraview/auroraview-blender",
-          "revision": "4fffb88467cda2bb7ed57c1182b53814f60f811f"
+          "revision": "1b38ceab82c0fea720066a38945a05b9cb210b33",
+          "version": "0.1.0b1"
+        }
+      }
+    },
+    "0.1.7": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "0366708f38f87521f875954af1ca702be5f19dd0",
+        "sha256": "e0e6b2c33a9afd1be4de3e3f3cd2180939fb0ac97b01d63f7a593f7025c50d2c",
+        "review_run": "52491511086",
+        "review_merge": "f5fde0db8994670e88f6d0f7295af71ee3399c87"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "460c81b151deb68b63b19095eac7ce0c442eb94d",
+          "version": "0.1.0"
+        },
+        "maya-assistant": {
+          "repo": "dcc-mcp/maya-assistant",
+          "revision": "98f25cdc3a50cf3942f374a6fd59988e635acd08",
+          "version": "0.1.0"
+        },
+        "auroraview-maya": {
+          "repo": "try-auroraview/auroraview-maya",
+          "revision": "4d17b045a14c44e5e4c5de1ff15e80ad7f137bd2",
+          "version": "0.1.1"
+        },
+        "houdini-assistant": {
+          "repo": "dcc-mcp/houdini-assistant",
+          "revision": "85fb1a24bc2c5f55d0944e869ef3ce83f0e61b8d",
+          "version": "0.1.0"
+        },
+        "auroraview-houdini": {
+          "repo": "try-auroraview/auroraview-houdini",
+          "revision": "0f25e14add3fe1efe91ef0a63fdd7ed48f6b090c",
+          "version": "0.1.1"
+        },
+        "3dsmax-assistant": {
+          "repo": "dcc-mcp/3dsmax-assistant",
+          "revision": "4f774919f28268791e2a2394d71f8055815e9003",
+          "version": "0.1.0"
+        },
+        "auroraview-3dsmax": {
+          "repo": "try-auroraview/auroraview-3dsmax",
+          "revision": "5a9d325d3fb025ead7f98290573940cf75a70a69",
+          "version": "0.1.2"
+        },
+        "blender-assistant": {
+          "repo": "dcc-mcp/blender-assistant",
+          "revision": "010bbd8c794f6c8bf656e8021e7a993a5b11cdc4",
+          "version": "0.1.0"
+        },
+        "auroraview-blender": {
+          "repo": "try-auroraview/auroraview-blender",
+          "revision": "1b38ceab82c0fea720066a38945a05b9cb210b33",
+          "version": "0.1.0b1"
+        }
+      }
+    },
+    "0.1.8": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "d79f0dee4a9ef60b0bf280c26c6a8830b7156e39",
+        "sha256": "976abd481dcc66cc652efa49401c74e8172f28f460f4f34f392b7a000e924e30",
+        "review_run": "52506511721",
+        "review_merge": "e06cd4d94868ac49199fd7e212ba0fc4aff2a7a7"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "460c81b151deb68b63b19095eac7ce0c442eb94d",
+          "version": "0.1.0"
+        },
+        "maya-assistant": {
+          "repo": "dcc-mcp/maya-assistant",
+          "revision": "b3e0dddd6b1519ecdd6fb6abac20e916a63bc49d",
+          "version": "0.1.0"
+        },
+        "auroraview-maya": {
+          "repo": "try-auroraview/auroraview-maya",
+          "revision": "4d17b045a14c44e5e4c5de1ff15e80ad7f137bd2",
+          "version": "0.1.1"
+        },
+        "houdini-assistant": {
+          "repo": "dcc-mcp/houdini-assistant",
+          "revision": "85fb1a24bc2c5f55d0944e869ef3ce83f0e61b8d",
+          "version": "0.1.0"
+        },
+        "auroraview-houdini": {
+          "repo": "try-auroraview/auroraview-houdini",
+          "revision": "0f25e14add3fe1efe91ef0a63fdd7ed48f6b090c",
+          "version": "0.1.1"
+        },
+        "3dsmax-assistant": {
+          "repo": "dcc-mcp/3dsmax-assistant",
+          "revision": "4f774919f28268791e2a2394d71f8055815e9003",
+          "version": "0.1.0"
+        },
+        "auroraview-3dsmax": {
+          "repo": "try-auroraview/auroraview-3dsmax",
+          "revision": "5a9d325d3fb025ead7f98290573940cf75a70a69",
+          "version": "0.1.2"
+        },
+        "blender-assistant": {
+          "repo": "dcc-mcp/blender-assistant",
+          "revision": "010bbd8c794f6c8bf656e8021e7a993a5b11cdc4",
+          "version": "0.1.0"
+        },
+        "auroraview-blender": {
+          "repo": "try-auroraview/auroraview-blender",
+          "revision": "1b38ceab82c0fea720066a38945a05b9cb210b33",
+          "version": "0.1.0b1"
+        }
+      }
+    },
+    "0.1.9": {
+      "web": {
+        "repo": "dcc-mcp/dcc-assistant",
+        "revision": "6051ebb1a6acea158c788ea6629caa56cb124169",
+        "sha256": "9c428e08c660a0ed0952e525ff530ca19ea87f9d583ca8ff61232651e645c6fe",
+        "review_run": "52538812930",
+        "review_merge": "2315dc7b2240db22cf7f993677d3b51e897afccb"
+      },
+      "packages": {
+        "unreal-assistant": {
+          "repo": "dcc-mcp/unreal-assistant",
+          "revision": "460c81b151deb68b63b19095eac7ce0c442eb94d",
+          "version": "0.1.0"
+        },
+        "maya-assistant": {
+          "repo": "dcc-mcp/maya-assistant",
+          "revision": "b3e0dddd6b1519ecdd6fb6abac20e916a63bc49d",
+          "version": "0.1.0"
+        },
+        "auroraview-maya": {
+          "repo": "try-auroraview/auroraview-maya",
+          "revision": "4d17b045a14c44e5e4c5de1ff15e80ad7f137bd2",
+          "version": "0.1.1"
+        },
+        "houdini-assistant": {
+          "repo": "dcc-mcp/houdini-assistant",
+          "revision": "85fb1a24bc2c5f55d0944e869ef3ce83f0e61b8d",
+          "version": "0.1.0"
+        },
+        "auroraview-houdini": {
+          "repo": "try-auroraview/auroraview-houdini",
+          "revision": "0f25e14add3fe1efe91ef0a63fdd7ed48f6b090c",
+          "version": "0.1.1"
+        },
+        "3dsmax-assistant": {
+          "repo": "dcc-mcp/3dsmax-assistant",
+          "revision": "4f774919f28268791e2a2394d71f8055815e9003",
+          "version": "0.1.0"
+        },
+        "auroraview-3dsmax": {
+          "repo": "try-auroraview/auroraview-3dsmax",
+          "revision": "5a9d325d3fb025ead7f98290573940cf75a70a69",
+          "version": "0.1.2"
+        },
+        "blender-assistant": {
+          "repo": "dcc-mcp/blender-assistant",
+          "revision": "010bbd8c794f6c8bf656e8021e7a993a5b11cdc4",
+          "version": "0.1.0"
+        },
+        "auroraview-blender": {
+          "repo": "try-auroraview/auroraview-blender",
+          "revision": "1b38ceab82c0fea720066a38945a05b9cb210b33",
+          "version": "0.1.0b1"
         }
       }
     }
@@ -152,7 +329,11 @@
   "native": {
     "desktop": {
       "repo": "dcc-mcp/dcc-mcp-desktop",
-      "revision": "1b97cfad5f6d6c59befa24bb097b01ddffa56685"
+      "revision": "ec6796699ce98a121c0c20948356b16e0194ece6"
+    },
+    "cuemesh": {
+      "repo": "dcc-mcp/cuemesh",
+      "revision": "86bbea170e61469adca4f6a5f5e03fade6f6e5fd"
     },
     "maya-adapter": {
       "repo": "dcc-mcp/dcc-mcp-maya",

@@ -67,20 +67,70 @@ class WorkspaceBuildTests(unittest.TestCase):
         self.assertEqual(locks, json.loads(builder.LOCK.read_bytes()))
         self.assertIs(builder.build_kit.bundle.PIN, default)
 
-    def test_default_kit_uses_the_shared_main_build_with_matching_host_packages(self):
+    def test_default_kit_uses_the_reviewed_reconnect_build_with_matching_host_packages(self):
         locks = json.loads(builder.LOCK.read_bytes())
         web, release, packages = builder._locked_inputs(locks, None, None, None)
-        self.assertEqual(release, builder.build_kit.motion_archive.LINKED)
-        self.assertEqual(web["ci_run"], "51216754418")
-        self.assertEqual(web["revision"], "a2e8340c957df5700e5bf29a17ae6cdba9dd6208")
+        self.assertEqual(release, builder.build_kit.motion_archive.RECONNECT)
+        self.assertEqual(web["review_run"], "52538812930")
+        self.assertEqual(web["review_merge"], "2315dc7b2240db22cf7f993677d3b51e897afccb")
+        self.assertEqual(web["revision"], "6051ebb1a6acea158c788ea6629caa56cb124169")
+        self.assertEqual(set(packages), set(locks["web_variants"][release.version]["packages"]))
         for name, record in packages.items():
             self.assertEqual(builder._identity(record)[0], locks["packages"][name]["repo"])
+            self.assertTrue(record["version"])
+        self.assertEqual(packages["auroraview-3dsmax"]["version"], "0.1.2")
+        for version, variant in locks["web_variants"].items():
+            web_record = variant["web"]
+            if "review_run" in web_record or "ci_run" in web_record:
+                with self.subTest(version=version):
+                    builder._ci_source(web_record)
         baseline = Path(builder.build_kit.bundle.PIN.filename)
         self.assertEqual(builder._locked_inputs(locks, baseline, None, None)[1].version, "0.1.0")
 
+    def test_prior_authorized_releases_remain_selectable(self):
+        locks = json.loads(builder.LOCK.read_bytes())
+        motion = builder.build_kit.motion_archive
+        for release in (
+            builder.build_kit.bundle.PIN,
+            motion.STREAM,
+            motion.WORKSPACE,
+            motion.UNIFIED,
+            motion.LINKED,
+            motion.FOCUS,
+            motion.WORKBENCH,
+        ):
+            with self.subTest(version=release.version):
+                web, selected, _ = builder._locked_inputs(
+                    locks, Path(release.filename), release.version, release.sha256
+                )
+                self.assertEqual(selected, release)
+                self.assertEqual(web["sha256"], release.sha256)
+        with self.assertRaisesRegex(ValueError, "locked web SHA-256"):
+            builder._locked_inputs(
+                locks,
+                Path(motion.LINKED.filename),
+                "0.1.6",
+                "95dbde75099682510d2cd11c6620d0e7527b91401cb42843efcd708fbd710f6a",
+            )
+
+    def test_locked_adapter_version_is_checked_after_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = "auroraview-3dsmax"
+            folder = root / "wheels" / name
+            folder.mkdir(parents=True)
+            path = folder / "adapter.whl"
+            path.write_bytes(b"mock")
+            with patch.object(builder, "_run"), patch.object(
+                builder.build_kit, "_wheel", return_value=(name, "0.1.3", {})
+            ):
+                with self.assertRaisesRegex(ValueError, "Locked auroraview-3dsmax version"):
+                    builder._wheel(root, root, name, "0.1.2")
+                self.assertEqual(builder._wheel(root, root, name, "0.1.3"), path)
+
     def test_download_requires_a_matching_successful_main_push_and_locked_bytes(self):
         web, release, _ = builder._locked_inputs(
-            json.loads(builder.LOCK.read_bytes()), None, None, None
+            json.loads(builder.LOCK.read_bytes()), None, "0.1.6", None
         )
         run = {
             "head_repository": {"full_name": web["repo"]},
@@ -119,7 +169,7 @@ class WorkspaceBuildTests(unittest.TestCase):
             builder, "_run", side_effect=download
         ), patch.object(builder, "_wheel") as build:
             with self.assertRaisesRegex(ValueError, "archive SHA-256"):
-                builder.assemble(Path(temp) / "out.zip", fetch=True)
+                builder.assemble(Path(temp) / "out.zip", fetch=True, web_version="0.1.6")
             build.assert_not_called()
 
     def test_candidate_requires_reviewed_web_and_unreal_records(self):
