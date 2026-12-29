@@ -293,7 +293,9 @@ def main(argv=None):
     parser.add_argument("--distribution", choices=("desktop", "linked", "standalone"))
     args = parser.parse_args(argv)
     try:
-        result = build(**vars(args))
+        values = vars(args)
+        values["receipt_path"] = values.pop("receipt")
+        result = build(**values)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         print("DCC Buddy distribution build: {}".format(error), file=sys.stderr)
         return 1
