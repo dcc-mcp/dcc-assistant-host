@@ -1,12 +1,228 @@
 import sys
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from dcc_assistant_host import desktop_ui, launch_protocol, surface  # noqa: E402
 from dcc_assistant_host import qt_layout as host  # noqa: E402
-from dcc_assistant_host import surface
+
+
+class TestLinkedStartup(unittest.TestCase):
+    def setUp(self):
+        self.parent, self.timer, self.status = Mock(), Mock(), Mock()
+        self.parent.isVisible.return_value = True
+        self.source = SimpleNamespace(
+            instance_id="bfc8c80d-9058-4bcf-bbe5-3faf9a31be89", dcc="maya"
+        )
+        self.context = Mock(return_value=self.source)
+        self.stub(patch.object(launch_protocol, "request_launch", side_effect=AssertionError))
+        self.page = self.stub(patch.object(desktop_ui, "LinkedPage"))
+        self.session = self.stub(patch.object(surface, "DesktopSession"))
+        self.bridge = self.stub(patch.object(surface, "WebBridge"))
+        self.bridge.return_value.document_ready = False
+        self.views = []
+
+        def mount(entry):
+            view = Mock(current_url=surface.assistant_entry_url(), is_loading=False, is_alive=True)
+            self.views.append(view)
+            return surface.AssistantSurface(view, lambda _: view.timer, self.context)
+
+        self.mount = Mock(side_effect=mount)
+        self.panel = surface.LinkedSurface(
+            self.parent, lambda _: self.timer, self.context, self.mount, self.status
+        )
+        self.addCleanup(self.panel.close)
+        self.tick = self.timer.timeout.connect.call_args[0][0]
+
+    def stub(self, change):
+        result = change.start()
+        self.addCleanup(change.stop)
+        return result
+
+    def open_page(self):
+        result = Future()
+        self.page.return_value.submit.return_value = result
+        self.panel.host_shown()
+        self.tick()
+        result.set_result(Path("verified/index.html"))
+        self.tick()
+        return self.views[-1]
+
+    def test_notifies_layout_once_after_the_first_confirmed_document(self):
+        observations = []
+        self.panel.on_first_ready(
+            lambda: observations.append((self.panel.loading, self.status.call_args[0]))
+        )
+        with self.assertRaises(RuntimeError):
+            self.panel.on_first_ready(Mock())
+        view = self.open_page()
+        view.timer.timeout.connect.call_args[0][0]()
+        self.tick()
+        self.assertFalse(observations)
+        self.bridge.return_value.document_ready = True
+        self.tick()
+        self.assertEqual(observations, [(False, (None,))])
+        self.panel._document_changed(self.panel._child)
+        self.tick()
+        self.assertEqual(len(observations), 1)
+        with self.assertRaises(RuntimeError):
+            self.panel.on_first_ready(Mock())
+
+    def test_layout_callback_cannot_close_the_webview_on_error(self):
+        with self.assertRaises(TypeError):
+            self.panel.on_first_ready(None)
+        self.panel.on_first_ready(Mock(side_effect=RuntimeError("released")))
+        view = self.open_page()
+        view.timer.timeout.connect.call_args[0][0]()
+        self.bridge.return_value.document_ready = True
+        with self.assertLogs(surface.__name__, level="WARNING"):
+            self.tick()
+        self.assertFalse(self.panel.loading)
+        self.status.assert_called_with(None)
+        view.close.assert_not_called()
+
+    def test_closing_during_startup_row_removal_releases_the_observer(self):
+        callback = Mock()
+        self.panel.on_first_ready(callback)
+        view = self.open_page()
+        view.timer.timeout.connect.call_args[0][0]()
+        self.bridge.return_value.document_ready = True
+        self.status.side_effect = lambda reason: self.panel.close() if reason is None else None
+        self.tick()
+        callback.assert_not_called()
+        self.assertIsNone(self.panel._first_ready)
+        view.close.assert_called_once_with()
+
+    def test_only_javascript_confirmation_finishes_startup(self):
+        view = self.open_page()
+        self.assertTrue(self.panel.loading)
+        view.loadFinished.connect.call_args[0][0](True)
+        view.timer.timeout.connect.call_args[0][0]()
+        self.tick()
+        self.assertTrue(self.panel.loading)
+        self.status.assert_called_with("connecting")
+        self.session.return_value.suppress_auto_launch.assert_called_once_with()
+        self.bridge.return_value.document_ready = True
+        self.tick()
+        self.assertFalse(self.panel.loading)
+        self.status.assert_called_with(None)
+        self.timer.stop.assert_called()
+        view.close.assert_not_called()
+
+    def test_show_event_exception_reported_later_can_retry_with_a_new_view(self):
+        view = self.open_page()
+        self.bridge.return_value.install.side_effect = RuntimeError("0x8007139F /private/path")
+        view.timer.timeout.connect.call_args[0][0]()
+        view.close.assert_not_called()
+        self.tick()
+        self.assertFalse(self.panel.loading)
+        self.status.assert_called_with("view_failed", None)
+        self.bridge.return_value.close.assert_called_once_with()
+        view.close.assert_called_once_with()
+        view.deleteLater.assert_called_once_with()
+        self.bridge.return_value.install.side_effect = None
+        self.panel.retry()
+        replacement = self.open_page()
+        view.loadFinished.connect.call_args[0][0](False)
+        replacement.timer.timeout.connect.call_args[0][0]()
+        self.bridge.return_value.document_ready = True
+        self.tick()
+        self.status.assert_called_with(None)
+        self.assertIsNot(view, replacement)
+        replacement.close.assert_not_called()
+
+    def test_failed_navigation_and_dead_view_stop_before_binding(self):
+        view = self.open_page()
+        view.loadFinished.connect.call_args[0][0](False)
+        self.tick()
+        self.status.assert_called_with("view_failed", None)
+        self.panel.retry()
+        view = self.open_page()
+        view.is_alive = False
+        self.tick()
+        self.status.assert_called_with("view_failed", None)
+        self.bridge.assert_not_called()
+        view.deleteLater.assert_called_once_with()
+
+    @patch.object(surface, "monotonic", return_value=0)
+    def test_no_navigation_and_unanswered_javascript_have_separate_deadlines(self, now):
+        view = self.open_page()
+        now.return_value = 11
+        self.tick()
+        self.status.assert_called_with("view_timeout", None)
+        view.deleteLater.assert_called_once_with()
+        self.panel.retry()
+        replacement = self.open_page()
+        replacement.timer.timeout.connect.call_args[0][0]()
+        self.tick()
+        now.return_value = 27
+        self.tick()
+        self.status.assert_called_with("connect_timeout", None)
+        replacement.deleteLater.assert_called_once_with()
+        self.bridge.return_value.close.assert_called_once_with()
+        self.bridge.return_value.document_ready = True
+        self.tick()
+        self.assertFalse(self.panel.loading)
+        self.status.assert_called_with("connect_timeout", None)
+
+    def test_cancelling_during_handshake_retires_the_child_exactly_once(self):
+        view = self.open_page()
+        view.timer.timeout.connect.call_args[0][0]()
+        self.panel.cancel()
+        self.status.assert_called_with("cancelled", None)
+        self.panel.close()
+        self.tick()
+        self.bridge.return_value.close.assert_called_once_with()
+        view.deleteLater.assert_called_once_with()
+
+    def test_cancel_in_native_install_does_not_close_inside_the_callback(self):
+        view = self.open_page()
+        nested = []
+
+        def install():
+            view.timer.timeout.connect.call_args[0][0]()
+            self.panel.cancel()
+            nested.append(view.close.called)
+
+        self.bridge.return_value.install.side_effect = install
+        view.timer.timeout.connect.call_args[0][0]()
+        self.assertEqual(nested, [False])
+        self.bridge.return_value.install.assert_called_once_with()
+        self.bridge.return_value.close.assert_called_once_with()
+        view.deleteLater.assert_called_once_with()
+
+    def test_navigation_inside_show_does_not_call_javascript_until_host_shown(self):
+        factory = self.mount.side_effect
+
+        def show(entry):
+            child = factory(entry)
+            view = self.views[-1]
+            view.loadFinished.connect.call_args[0][0](True)
+            view.timer.timeout.connect.call_args[0][0]()
+            self.bridge.assert_not_called()
+            self.tick()
+            return child
+
+        self.mount.side_effect = show
+        view = self.open_page()
+        self.mount.assert_called_once()
+        view.timer.timeout.connect.call_args[0][0]()
+        self.bridge.return_value.install.assert_called_once_with()
+
+    def test_renderer_exit_after_handshake_rearms_recovery_outside_the_signal(self):
+        view = self.open_page()
+        view.timer.timeout.connect.call_args[0][0]()
+        self.bridge.return_value.document_ready = True
+        self.tick()
+        self.assertFalse(self.panel.loading)
+        view.renderProcessTerminated.connect.call_args[0][0](1, 1)
+        view.close.assert_not_called()
+        self.tick()
+        self.status.assert_called_with("view_failed", None)
+        view.deleteLater.assert_called_once_with()
 
 
 class TestSurface(unittest.TestCase):

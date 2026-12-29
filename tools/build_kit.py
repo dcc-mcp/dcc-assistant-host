@@ -189,15 +189,7 @@ def web_release(archive, web_sha256=None):
         return pin
     if pin == motion_archive.MOTION:
         raise ValueError("Motion preview requires its exact reviewed web archive")
-    for candidate in (
-        motion_archive.STREAM,
-        motion_archive.WORKSPACE,
-        motion_archive.UNIFIED,
-        motion_archive.LINKED,
-        motion_archive.FOCUS,
-        motion_archive.WORKBENCH,
-        motion_archive.RECONNECT,
-    ):
+    for candidate, *_ in motion_archive.reviewed_archives():
         if archive.name == candidate.filename:
             if web_sha256 != candidate.sha256:
                 raise ValueError(

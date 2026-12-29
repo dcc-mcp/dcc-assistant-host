@@ -67,9 +67,12 @@ def _payload(package, hosts):
     files = {
         "installer.py": setup,
         SDK + "installer.py": setup,
+        # Declare the loader choice without filesystem probes on the DCC UI thread.
+        # The release marker, ZIP and asset checks remain mandatory on the worker.
         SDK + "bundle.py": build_kit._kit_bundle(
             build_kit.read(runtime / "bundle.py"), release, assets
-        ),
+        )
+        + b"\nLINKED_KIT = True\n",
         SDK + "desktop_ui.py": build_kit.read(runtime / "desktop_ui.py"),
         SDK + "launch_protocol.py": build_kit.read(runtime / "launch_protocol.py"),
         installer.PREWARM: build_kit.read(ROOT / "tools/prewarm_desktop_ui.py"),

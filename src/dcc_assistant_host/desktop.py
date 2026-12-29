@@ -813,6 +813,7 @@ class DesktopSession:
         self._activity_namespace = uuid4().hex
         self._input_protocol = workbench_input_protocol()
         self._may_wake = True
+        self._await_panel_owner = False
         self._closing = threading.Event()
         self._reset_connection(None)
 
@@ -892,6 +893,7 @@ class DesktopSession:
         # Do not relaunch an owner that the user chose to quit. Keep discovering
         # new generations, and reserve activation for another explicit open.
         self._may_wake = False
+        self._await_panel_owner = False
         feature = negotiated.get("handoffVersion")
         self._handoff_version = 1 if type(feature) is int and feature == 1 else None
 
@@ -1472,7 +1474,7 @@ class DesktopSession:
             self.stop_workbench_input()
         return view
 
-    def workbench_input_generation(self, *, receipt=False):
+    def workbench_input_generation(self, *, receipt=False, link=None):
         """A private identity token for queued calls and uncollected replies. No I/O."""
         binding = self._input_binding
         if (
@@ -1485,6 +1487,7 @@ class DesktopSession:
             and self._active_run is None
             and self._dictation_recording is None
             and _workbench_matches(binding.hint, self._instance)
+            and (link is None or binding.accepts(link))
         ):
             return binding.receipts if receipt else binding.generation
         return None
@@ -1532,11 +1535,17 @@ class DesktopSession:
         if self._input_protocol is None:
             raise RuntimeError("Workbench input is unavailable")
         request = self._input_protocol.checked_payload(intent["request"])
+        action = request["action"]
         binding = self._input_binding
         if binding is None or not binding.accepts(request):
             raise RuntimeError("Workbench input is unavailable")
+        host = self._instance["dccType"]
+        if (
+            action in self._input_protocol.LINK_ACTIONS
+            and action not in self._input_protocol.supported_links(host)
+        ):
+            raise RuntimeError("Workbench link is unavailable")
         self._require_input_owner(binding)
-        action = request["action"]
         try:
             cancel = binding.begin(request)
             if cancel is not None:
@@ -1546,6 +1555,11 @@ class DesktopSession:
             response = self._post("workbenchInput", request, timeout=_WRITE_TIMEOUT)
             self._require_input_owner(binding)
             result = self._input_protocol.receipt(request, response)
+            if action == "capabilities" and "links" in result:
+                supported = self._input_protocol.supported_links(host)
+                links = [item for item in result.pop("links") if item in supported]
+                if links:
+                    result["links"] = links
             if any(self._grant in item for item in result.values() if isinstance(item, str)):
                 raise RuntimeError("Invalid workbench response")
         except _DesktopRejected:
@@ -1908,6 +1922,11 @@ class DesktopSession:
         """Interrupt only the offline descriptor wait, not an accepted operation."""
         self._closing.set()
 
+    def suppress_auto_launch(self):
+        """The visible linked panel owns activation while its browser starts."""
+        self._may_wake = False
+        self._await_panel_owner = True
+
     def _wake_owner(self):
         """Wake on first use only, never on writes, denied requests or a missing optional UI."""
         if not self._may_wake or self._closing.is_set() or self._instance["pid"] != os.getpid():
@@ -1975,7 +1994,8 @@ class DesktopSession:
                 return self._read()
             except (FileNotFoundError, ConnectionRefusedError):
                 self._clear_authorization(notify=False)
-                if self._wake_owner():
+                if self._await_panel_owner or self._wake_owner():
+                    self._await_panel_owner = False
                     return self._read_after_launch()
                 _start_packaged_service()
                 raise

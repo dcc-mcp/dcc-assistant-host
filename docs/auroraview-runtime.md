@@ -1,6 +1,6 @@
 # Stage AuroraView for DCC Buddy on Windows x64
 
-## Current release for the 0.1.6 kit
+## Current release for the 0.1.10 kit
 
 Use the unmodified [AuroraView 0.5.24 release](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.24).
 Maya and Houdini need both `register_host_package` and `QtHostAdapterMixin`

@@ -42,35 +42,16 @@ def stage(archive, destination, pin):
     if archive.name != pin.filename or archive.stat().st_size > MAX_BYTES:
         raise ValueError("Incorrect archive name or size")
     limit = min(MAX_BYTES, 8 * 1024 * 1024)
-    editions = (
-        (motion_archive.MOTION, motion_archive.SIZE, None),
-        (
-            motion_archive.RECONNECT,
-            motion_archive.RECONNECT_SIZE,
-            motion_archive._build_reconnect_files,
-        ),
-        (
-            motion_archive.WORKBENCH,
-            motion_archive.WORKBENCH_SIZE,
-            motion_archive._build_workbench_files,
-        ),
-        (motion_archive.FOCUS, motion_archive.FOCUS_SIZE, motion_archive._build_focus_files),
-        (motion_archive.LINKED, motion_archive.LINKED_SIZE, motion_archive._build_linked_files),
-        (motion_archive.UNIFIED, motion_archive.UNIFIED_SIZE, motion_archive._build_unified_files),
-        (motion_archive.STREAM, motion_archive.STREAM_SIZE, motion_archive._build_stream_files),
-        (
-            motion_archive.WORKSPACE,
-            motion_archive.WORKSPACE_SIZE,
-            motion_archive._build_workspace_files,
-        ),
-    )
     installed = False
-    reader = None
-    for reviewed, size, candidate_reader in editions:
+    candidate = False
+    for reviewed, size, *_ in (
+        (motion_archive.MOTION, motion_archive.SIZE),
+        *motion_archive.reviewed_archives(),
+    ):
         if pin is bundle.PIN and pin == reviewed:
             installed = True
-        elif pin is reviewed and candidate_reader is not None:
-            reader = candidate_reader
+        elif pin is reviewed and reviewed != motion_archive.MOTION:
+            candidate = True
         else:
             continue
         limit = min(MAX_BYTES, size)
@@ -81,8 +62,8 @@ def stage(archive, destination, pin):
         raise ValueError("Archive SHA-256 mismatch")
     if installed:
         motion_archive.read_pinned(archive, pin)
-    elif reader is not None:
-        reader(archive)
+    elif candidate:
+        motion_archive.read_reviewed(archive, pin)
     with tempfile.TemporaryDirectory(dir=str(destination.parent)) as scratch:
         out = Path(scratch) / "web"
         out.mkdir()

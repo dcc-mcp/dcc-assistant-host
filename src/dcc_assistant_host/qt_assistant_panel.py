@@ -1,19 +1,28 @@
 """Shared Qt wrapper for the reviewed DCC Buddy bundle."""
 
 import sys
+from time import monotonic
 
 from .context import SourceContext
 
 _MESSAGES = {
-    "preparing": (
-        "Preparing the DCC Buddy panel…",
-        "正在准备 DCC Buddy 面板…",
-        "DCC Buddy のパネルを準備しています…",
+    "starting": (
+        "Starting DCC Buddy Desktop…",
+        "正在启动 DCC Buddy 桌面端…",
+        "DCC Buddy デスクトップを起動中…",
     ),
     "waiting": (
-        "Waiting for DCC Buddy Desktop. The panel will open automatically.",
-        "正在等待 DCC Buddy 桌面端启动，面板会自动打开。",
-        "DCC Buddy デスクトップの起動後、パネルが自動で開きます。",
+        "Waiting for DCC Buddy Desktop…",
+        "正在等待 DCC Buddy 桌面端…",
+        "DCC Buddy デスクトップを待機中…",
+    ),
+    "downloading": ("Downloading chat files…", "正在下载对话文件…", "ファイルをダウンロード中…"),
+    "verifying": ("Verifying chat files…", "正在校验对话文件…", "ファイルを検証中…"),
+    "opening": ("Opening chat…", "正在打开对话…", "チャットを開いています…"),
+    "connecting": (
+        "Connecting to this scene…",
+        "正在连接当前场景…",
+        "現在のシーンに接続中…",
     ),
     "manual": (
         "Start DCC Buddy Desktop. The panel will open automatically.",
@@ -29,6 +38,21 @@ _MESSAGES = {
         "Could not verify the panel files. Check the DCC Buddy kit and Desktop version.",
         "面板文件未通过校验。请检查 DCC Buddy 套件和桌面端版本。",
         "パネルを検証できません。DCC Buddy キットとデスクトップのバージョンをご確認ください。",
+    ),
+    "view_failed": (
+        "Chat could not open. Retry to create a new view.",
+        "对话视图未能打开。请重试以重新创建视图。",
+        "チャットを開けません。再試行してビューを作り直してください。",
+    ),
+    "view_timeout": (
+        "Chat did not load in time. Retry to reopen it.",
+        "对话加载超时。请重试。",
+        "チャットの読み込みがタイムアウトしました。再試行してください。",
+    ),
+    "connect_timeout": (
+        "Connection timed out. Check Desktop and the host plug-in, then retry.",
+        "连接当前场景超时。请检查桌面端和宿主插件，然后重试。",
+        "接続がタイムアウトしました。デスクトップとプラグインを確認し、再試行してください。",
     ),
     "failed": (
         "Could not open the DCC Buddy panel. Check the host integration and retry.",
@@ -57,52 +81,102 @@ def linked_panel(parent, layout, timer_type, read_context, mount, *, language=""
     """Leave ordinary kits on their synchronous offline path without importing Qt."""
     from . import desktop_ui
 
-    if not desktop_ui.is_linked():
+    if desktop_ui.is_linked() is False:
         return None
 
     from qtpy import QtCore, QtWidgets
 
     from .surface import LinkedSurface
 
-    locale = language or QtCore.QLocale.system().name().partition("_")[0]
+    locale = (language or QtCore.QLocale.system().name()).lower().replace("-", "_").split("_")[0]
+    if locale == "cn":
+        locale = "zh"
     index = {"zh": 1, "ja": 2}.get(locale, 0)
-    label = QtWidgets.QLabel(parent)
-    label.setTextFormat(QtCore.Qt.PlainText)
-    label.setAlignment(QtCore.Qt.AlignCenter)
-    label.setWordWrap(True)
-    label.setMargin(16)
-    button = QtWidgets.QPushButton(parent)
-    button.setAutoDefault(False)
-    layout.addWidget(label)
-    layout.addWidget(button, 0, QtCore.Qt.AlignHCenter)
+    label = button = row = previous = None
+    changed = 0.0
 
-    previous = None
+    def controls():
+        # One stable, wrapping row above the native HWND. A short cache hit
+        # changes neither the layout nor the text before the child appears.
+        notice = QtWidgets.QLabel(parent)
+        notice.setTextFormat(QtCore.Qt.PlainText)
+        notice.setWordWrap(True)
+        notice.setMinimumWidth(0)
+        action = QtWidgets.QPushButton(parent)
+        action.setAutoDefault(False)
+
+        def clicked(*_):
+            if action is not button:
+                return
+            if panel.loading:
+                panel.cancel()
+            else:
+                panel.retry()
+
+        action.clicked.connect(clicked)
+        bar = QtWidgets.QHBoxLayout()
+        bar.setContentsMargins(12, 8, 12, 8)
+        bar.setSpacing(8)
+        bar.addWidget(notice, 1)
+        bar.addWidget(action)
+        layout.insertLayout(0, bar)
+        layout.setAlignment(bar, QtCore.Qt.AlignTop)
+        return notice, action, bar
+
+    def remove_controls():
+        for widget in (label, button):
+            widget.hide()
+            row.removeWidget(widget)
+            widget.deleteLater()
+        layout.removeItem(row)
+        row.deleteLater()
 
     def status(state, error=None):
-        nonlocal previous
+        nonlocal previous, changed, label, button, row
+        if state == "preparing":
+            if previous == "opening":
+                changed = monotonic()
+                return
+            if row is not None:
+                # A retry gets its own action so queued clicks on the failed
+                # attempt cannot cancel a new one.
+                remove_controls()
+                label = button = row = None
+            state = "opening"
         if previous == state:
             return
-        previous = state
         if state is None:
-            for widget in (label, button):
-                widget.hide()
-                layout.removeWidget(widget)
-                widget.deleteLater()
+            remove_controls()
+            label = button = row = previous = None
+            changed = 0.0
             return
+        now = monotonic()
+        # Suppress transient text changes, never delay mounting or a failure.
+        if state in ("downloading", "verifying", "waiting", "connecting") and now - changed < 0.18:
+            return
+        if row is None:
+            label, button, row = controls()
+        previous, changed = state, now
         # Only the host's closed diagnostic vocabulary may replace the generic message.
         message = diagnose(error, locale) if error is not None and diagnose else None
         label.setText(message or _MESSAGES[state][index])
-        button.setText(_MESSAGES["cancel" if panel.loading else "retry"][index])
+        action = "cancel" if panel.loading or state == "opening" else "retry"
+        button.setText(_MESSAGES[action][index])
 
-    panel = LinkedSurface(parent, timer_type, read_context, mount, status)
+    def notify(timer):
+        def completed(future):
+            # Queue onto the parent's Qt thread, including when add_done_callback
+            # runs inline. The owned single-shot timer is also the watchdog.
+            if not future.cancelled():
+                try:
+                    QtCore.QMetaObject.invokeMethod(timer, "timeout", QtCore.Qt.QueuedConnection)
+                except (RuntimeError, TypeError):
+                    pass  # Parent already deleted, or a binding without this overload.
 
-    def clicked(*_):
-        if panel.loading:
-            panel.cancel()
-        else:
-            panel.retry()
+        return completed
 
-    button.clicked.connect(clicked)
+    panel = LinkedSurface(parent, timer_type, read_context, mount, status, notify=notify)
+    status("preparing")
     return panel
 
 

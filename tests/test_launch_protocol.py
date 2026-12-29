@@ -134,6 +134,19 @@ class LaunchProtocolTests(unittest.TestCase):
                 self.desktop.call({"type": "read"})
             self.assertEqual(endpoint.call_count, 1)
 
+    def test_linked_surface_waits_for_its_first_owner_but_never_wakes_a_second_time(self):
+        host = self.desktop
+        host.suppress_auto_launch()
+        with patch.object(desktop, "request_launch") as wake, patch.object(
+            desktop, "desktop_endpoint", side_effect=FileNotFoundError
+        ), patch.object(host, "_read_after_launch", return_value="ready") as wait:
+            self.assertEqual(host.call({"type": "read"}), "ready")
+            with self.assertRaises(FileNotFoundError):
+                host.call({"type": "read"})
+            wait.assert_called_once()
+            wake.assert_not_called()
+            self.assertFalse(host._closing.is_set())
+
     def test_invalid_descriptor_denial_and_timeout_are_not_absent_owner_signals(self):
         with patch.object(desktop, "request_launch") as wake:
             for error in (

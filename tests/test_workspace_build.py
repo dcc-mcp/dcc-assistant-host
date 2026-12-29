@@ -67,13 +67,13 @@ class WorkspaceBuildTests(unittest.TestCase):
         self.assertEqual(locks, json.loads(builder.LOCK.read_bytes()))
         self.assertIs(builder.build_kit.bundle.PIN, default)
 
-    def test_default_kit_uses_the_reviewed_reconnect_build_with_matching_host_packages(self):
+    def test_default_kit_uses_the_reviewed_links_build_with_matching_host_packages(self):
         locks = json.loads(builder.LOCK.read_bytes())
         web, release, packages = builder._locked_inputs(locks, None, None, None)
-        self.assertEqual(release, builder.build_kit.motion_archive.RECONNECT)
-        self.assertEqual(web["review_run"], "52538812930")
-        self.assertEqual(web["review_merge"], "2315dc7b2240db22cf7f993677d3b51e897afccb")
-        self.assertEqual(web["revision"], "6051ebb1a6acea158c788ea6629caa56cb124169")
+        self.assertEqual(release, builder.build_kit.motion_archive.LINKS)
+        self.assertEqual(web["ci_run"], "52565377619")
+        self.assertNotIn("review_merge", web)
+        self.assertEqual(web["revision"], "6ee604a52aa54ee120a90d27cb75b673bc233dd3")
         self.assertEqual(set(packages), set(locks["web_variants"][release.version]["packages"]))
         for name, record in packages.items():
             self.assertEqual(builder._identity(record)[0], locks["packages"][name]["repo"])
@@ -98,6 +98,7 @@ class WorkspaceBuildTests(unittest.TestCase):
             motion.LINKED,
             motion.FOCUS,
             motion.WORKBENCH,
+            motion.RECONNECT,
         ):
             with self.subTest(version=release.version):
                 web, selected, _ = builder._locked_inputs(

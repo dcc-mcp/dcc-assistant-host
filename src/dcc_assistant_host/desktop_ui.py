@@ -6,6 +6,7 @@ import http.client
 import io
 import os
 import re
+import socket
 import stat
 import threading
 import zipfile
@@ -22,12 +23,14 @@ from .context import SourceContext
 _MAX_BYTES = 32 * 1024 * 1024
 _TIMEOUT = 10
 _MARKER = ".release-sha256"
+_LINK = "linked-ui.sha256"
 _RETRY = "Start the matching DCC Buddy Desktop, run desktop_ui.prewarm() and retry."
 _CACHE_ERROR = (
     "Cannot use the private DCC Buddy UI cache. "
     "Check its permissions, links and unexpected files before retrying."
 )
 _worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dcc-buddy-ui")
+_activation = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dcc-buddy-wake")
 _guard = threading.Lock()
 _pending = None
 
@@ -140,12 +143,12 @@ def cached_entry() -> Path:
 
 
 def _linked_marker():
-    return Path(bundle.__file__).resolve().with_name("linked-ui.sha256")
+    return Path(bundle.__file__).resolve().with_name(_LINK)
 
 
 def is_linked():
-    """Select the worker path even for a broken link. The worker validates the marker."""
-    return os.path.lexists(str(_linked_marker()))
+    """A packaging hint picks the loader. The worker still checks the signed-off digest."""
+    return getattr(bundle, "LINKED_KIT", False) is True
 
 
 def _check_marker(marker, pin):
@@ -211,7 +214,7 @@ def _read_response(response, cancelled):
     return data
 
 
-def _download(pin, cancelled):
+def _download(pin, cancelled, progress):
     port, identity = _endpoint()
     _check_cancelled(cancelled)
     # HTTPConnection has no proxy, cookie jar or redirect handler. The descriptor
@@ -225,6 +228,8 @@ def _download(pin, cancelled):
             )
         except ConnectionRefusedError:
             raise _Offline("DCC Buddy Desktop is unavailable. " + _RETRY) from None
+        if progress:
+            progress("downloading")
         with connection.getresponse() as response:
             data = _read_response(response, cancelled)
     finally:
@@ -236,16 +241,18 @@ def _download(pin, cancelled):
         current = None
     if current != (port, identity):
         raise ValueError("Desktop changed during download")
+    if progress:
+        progress("verifying")
     if hashlib.sha256(data.getbuffer()).hexdigest() != pin.sha256:
         raise ValueError("Web archive SHA-256 mismatch")
     data.seek(0)
     return data
 
 
-def _release_files(pin, cancelled):
+def _release_files(pin, cancelled, progress):
     """Authenticate the ZIP and every member before any asset reaches disk."""
     try:
-        with _download(pin, cancelled) as data, zipfile.ZipFile(data) as archive:
+        with _download(pin, cancelled, progress) as data, zipfile.ZipFile(data) as archive:
             entries = archive.infolist()
             expanded = sum(e.file_size for e in entries)
             motion_archive._manifest(entries, len(bundle._ASSETS), expanded)
@@ -336,7 +343,7 @@ def _publish(cache, pin, files):
             _discard_staging(staging)
 
 
-def _prepare(cancelled=None):
+def _prepare(cancelled=None, progress=None):
     pin = _pin()
     try:
         cache = _cache_directory(create=True)
@@ -347,7 +354,7 @@ def _prepare(cancelled=None):
             _check_cancelled(cancelled)
             if _verified(root, pin):
                 return root / "index.html"
-            files = _release_files(pin, cancelled)
+            files = _release_files(pin, cancelled, progress)
             _check_cancelled(cancelled)
             _publish(cache, pin, files)
             if not _verified(root, pin):
@@ -384,6 +391,8 @@ class LinkedPage:
 
     def __init__(self, source):
         self._cancelled = threading.Event()
+        self._probe = None
+        self.stage = "preparing"
         self._hint = ()
         if (
             isinstance(source, SourceContext)
@@ -395,32 +404,68 @@ class LinkedPage:
 
     def cancel(self):
         self._cancelled.set()
+        if self._probe is not None:
+            self._probe.cancel()
 
     def submit(self):
         """Return a future for a verified path, or None while waiting for Desktop."""
         return _worker.submit(self._attempt)
+
+    def _progress(self, stage):
+        # Transfer progress means the GET reached a listener. Never wake
+        # again if the service disappears after accepting our request.
+        self._hint = None
+        self.stage = stage
+
+    def _wake(self, marker, pin, hint):
+        _check_marker(marker, pin)
+        _check_cancelled(self._cancelled)
+        self.stage = "starting"
+        self.start_manually = (
+            os.environ.get("DCC_BUDDY_AUTOSTART") == "1"
+            or os.environ.get("DCC_BUDDY_LAUNCH_DESKTOP", "1") != "1"
+            or not launch_protocol.request_launch(*hint)
+        )
+        if self.start_manually:
+            self.stage = "manual"
+
+    def _check_desktop(self, marker, pin, hint):
+        """A verified hot page can mount independently of this one startup check."""
+        _check_cancelled(self._cancelled)
+        try:
+            port, _ = _endpoint()
+            # A stale descriptor alone is not proof of a running Desktop. Never
+            # issue a second GET, send a grant or wake on an ambiguous timeout.
+            with socket.create_connection(("127.0.0.1", port), timeout=3):
+                return
+        except (_Offline, ConnectionRefusedError):
+            self._wake(marker, pin, hint)
+        except (OSError, ValueError, bundle.NotReady):
+            return
 
     def _attempt(self):
         _check_cancelled(self._cancelled)
         marker, pin = _linked_marker(), _pin()
         _check_marker(marker, pin)
         try:
-            entry = _prepare(self._cancelled)
+            entry = _prepare(self._cancelled, self._progress)
         except _Publishing:
+            self.stage = "preparing"
             return None
         except _Offline:
             # Retry on the panel's timer, never sleep under the publisher lock or
             # occupy the shared worker while another client can populate the cache.
             if self._hint is not None:
                 hint, self._hint = self._hint, None
-                _check_marker(marker, pin)
-                _check_cancelled(self._cancelled)
-                self.start_manually = (
-                    os.environ.get("DCC_BUDDY_AUTOSTART") == "1"
-                    or os.environ.get("DCC_BUDDY_LAUNCH_DESKTOP", "1") != "1"
-                    or not launch_protocol.request_launch(*hint)
-                )
+                self._wake(marker, pin, hint)
+            else:
+                self.stage = "manual" if self.start_manually else "waiting"
             return None
         _check_cancelled(self._cancelled)
         _check_marker(marker, pin)
+        if self._hint is not None:
+            # Consume the activation opportunity even when Desktop is already
+            # online. A later exit is the user's decision, not a new open.
+            hint, self._hint = self._hint, None
+            self._probe = _activation.submit(self._check_desktop, marker, pin, hint)
         return entry

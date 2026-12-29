@@ -18,30 +18,30 @@ $python = ".\.venv\Scripts\python.exe"
 
 ### Build the unified Agent UI
 
-New workspace builds select the 0.1.9 integration build for scoped follow-ups, voice input, Code workspaces,
-responsive transcript and scoped editor reconnection. The lock pins the exact
+New workspace builds select the 0.1.10 integration build for scoped follow-ups, voice input, Code workspaces,
+a responsive transcript, scoped reconnection and explicit file or scene links.
+The lock pins the exact
 web source, the reviewed ZIP and the matching Unreal adapter. Each target
 uses the same archive. Omit the host argument for all five editor entry points.
 
 ```powershell
-& $python -I -B tools/build_workspace.py --fetch --web-version 0.1.9 --output dcc-buddy-019.zip
-& $python -I -B tools/build_workspace.py --fetch --host maya --web-version 0.1.9 --output maya-019.zip
+& $python -I -B tools/build_workspace.py --fetch --web-version 0.1.10 --output dcc-buddy-010.zip
+& $python -I -B tools/build_workspace.py --fetch --host maya --web-version 0.1.10 --output maya-010.zip
 ```
 
-The current kit uses the [successful review build](https://github.com/dcc-mcp/dcc-assistant/actions/runs/52538812930)
-at `6051ebb1a6acea158c788ea6629caa56cb124169`. The artifact name uses its
-merge commit `2315dc7b2240db22cf7f993677d3b51e897afccb`. This is an integration
-build. The archive has 112 members. Another build used the same version
+The current kit uses the [verified main build](https://github.com/dcc-mcp/dcc-assistant/actions/runs/52565377619)
+at `6ee604a52aa54ee120a90d27cb75b673bc233dd3`. The artifact name uses the same commit.
+This is an integration build. The archive has 112 members. Another build used the same version
 and a different hash. `--fetch` uses an authenticated GitHub CLI to check
 the source and download this exact artifact. Local Vite chunk names and
 contents can differ across platforms. Preserve a verified copy of the ZIP
 for use after CI artifact expiry. Supply it via `--archive` with matching
 local clones for an offline build. The archive
-SHA-256 is `9c428e08c660a0ed0952e525ff530ca19ea87f9d583ca8ff61232651e645c6fe`.
+SHA-256 is `c417708a7f2c1d30cb59cce274f2eb8d07c454e9d4ba8a3eb2eec379868fa241`.
 Older locks remain available for earlier integrations.
 
 ```powershell
-& $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.9 --archive "$release\dcc-assistant-web-0.1.9.zip" --output offline-019.zip
+& $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.10 --archive "$release\dcc-assistant-web-0.1.10.zip" --output offline-010.zip
 ```
 
 ### Verify a Desktop-linked build
@@ -64,7 +64,7 @@ service-free kit records these native inputs without bundling the binaries.
 This Desktop revision embeds CueMesh `86bbea17`, which predates the
 [structured scene inventory fix](https://github.com/dcc-mcp/cuemesh/pull/276).
 
-The 0.1.6 package lock checks built wheel names and versions. The
+The package lock checks built wheel names and versions. The
 [Maya SDK integration](https://github.com/dcc-mcp/maya-assistant/pull/4) uses
 its reviewed commit because the default branch still lacks the SDK dependency.
 The 3ds Max assistant requires the
@@ -128,7 +128,7 @@ Use the emitted ZIP, manifest and installer checksums in the [offline installati
 The generic kit includes pure-Python host entry points and the verified frontend. Native wheels, licensed applications, Qt bindings, Gateway, DCC-MCP adapters and model credentials stay outside the kit. Match each runtime to the Python ABI inside its DCC.
 
 - [Maya Core staging](core-runtime.md) supplies the launch identity API absent from the original 0.22.5 distribution. The staging tool verifies every changed file and leaves the official wheel intact.
-- For the 0.1.6 kit, [stage the official AuroraView 0.5.24 runtime](auroraview-runtime.md#stage-and-verify-the-official-wheel) and check the editor's module order before launch. The earlier 0.5.17 overlay is a separate deployment.
+- For the 0.1.10 kit, [stage the official AuroraView 0.5.24 runtime](auroraview-runtime.md#stage-and-verify-the-official-wheel) and check the editor's module order before launch. The earlier 0.5.17 overlay is a separate deployment.
 - [Blender](https://github.com/dcc-mcp/blender-assistant/blob/main/docs/offline-blender.md) has its own dependency set. Houdini and 3ds Max also require different Core version ranges. Use separate Python directories and never overwrite a shared wheel cache. With uv, specify `--link-mode copy` before staging anything that will be changed.
 - The [external Unreal 4.18 launcher](https://github.com/dcc-mcp/unreal-assistant/blob/main/docs/python-sidecar.md) runs with a native 64-bit CPython and verified local wheels. The older frozen reference is unnecessary.
 

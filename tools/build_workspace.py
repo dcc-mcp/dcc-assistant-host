@@ -449,7 +449,11 @@ def main():
     )
     parser.add_argument(
         "--web-version",
-        choices=("0.1.0", "0.1.1", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.1.7", "0.1.8", "0.1.9"),
+        choices=(
+            "0.1.0",
+            "0.1.1",
+            *(pin.version for pin, *_ in build_kit.motion_archive.reviewed_archives()),
+        ),
         help="Locked web release (default: workspace pin, or the exact --archive filename)",
     )
     parser.add_argument(
