@@ -1,17 +1,20 @@
-"""Closed draft-input protocol for a verified, sessionless Desktop workbench."""
+"""Closed input protocol for a verified, sessionless Desktop workbench."""
 
 import re
 from uuid import UUID
 
-from .context import canonical_id
+from . import bundle
+from .context import SUPPORTED_HOSTS, canonical_id
 
 _BASE = {"version", "port", "webSha256", "frameId", "action"}
 _RECORDING = _BASE | {"recordingId"}
+LINK_ACTIONS = ("revealFile", "selectObject")
+_NODE_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LANGUAGES = ("zh-CN", "en-US")
 _TERMINAL = ("ended", "cancelled", "error")
 _STATES = ("starting", "listening", "finishing") + _TERMINAL
 _DEVICE = re.compile(
-    r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])(?: *\.|$)", re.IGNORECASE
+    r"(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9¹²³])(?: *\.|$)", re.IGNORECASE
 )
 
 
@@ -23,6 +26,54 @@ def _uuid4(value):
         and value != "00000000-0000-4000-8000-000000000000"
         and UUID(value).version == 4
     )
+
+
+def supported_links(host):
+    """Bound the broker's offer by the installed reviewed web version and host."""
+    if getattr(bundle.PIN, "version", None) != "0.1.10" or host not in SUPPORTED_HOSTS:
+        return ()
+    return LINK_ACTIONS if host == "maya" else ("revealFile",)
+
+
+def _drive_parts(value):
+    """Split a bounded local Windows path without consulting the filesystem."""
+    if not re.match(r"^[A-Za-z]:[\\/]", value) or re.search(
+        r'[:<>"|?*\x00-\x1f\x7f-\x9f]', value[2:]
+    ):
+        return None
+    parts = re.split(r"[\\/]", value[3:])
+    if any(not part or part.endswith((".", " ")) or _DEVICE.match(part) for part in parts):
+        return None
+    return parts
+
+
+def _link_path(value, *, scene=False):
+    # Never expand, resolve, open or stat a user-supplied path in the host.
+    if (
+        type(value) is not str
+        or len(value) > 1024
+        or not value.isprintable()
+        or len(value.encode("utf-8")) > 1024
+        or "'" in value
+        or "\x60" in value
+        or ("/" in value and "\\" in value)
+    ):
+        return False
+    parts = _drive_parts(value)
+    if not parts or any(part.startswith(" ") for part in parts):
+        return False
+    if scene:
+        stem, _, ext = parts[-1].rpartition(".")
+        return bool(stem) and ext.lower() in ("ma", "mb")
+    return True
+
+
+def _maya_node(value):
+    # Every accepted segment is ASCII, so the character and UTF-8 limits agree.
+    if type(value) is not str or not 0 < len(value) <= 256:
+        return False
+    nodes = value[1:].split("|") if value.startswith("|") else [value]
+    return all(_NODE_PART.fullmatch(part) for node in nodes for part in node.split(":"))
 
 
 def checked_payload(request):
@@ -43,6 +94,16 @@ def checked_payload(request):
         raise ValueError("Invalid workbench input")
     if action in ("capabilities", "pickFolder"):
         expected = _BASE
+    elif action == "revealFile":
+        expected = _BASE | {"path"}
+        if not _link_path(request.get("path")):
+            raise ValueError("Invalid workbench file")
+    elif action == "selectObject":
+        expected = _BASE | {"scene", "object"}
+        if not _link_path(request.get("scene"), scene=True):
+            raise ValueError("Invalid workbench scene")
+        if not _maya_node(request.get("object")):
+            raise ValueError("Invalid workbench node")
     elif action in ("start", "read", "finish", "cancel"):
         expected = _RECORDING
         if not _uuid4(request.get("recordingId")):
@@ -67,18 +128,12 @@ def _bounded_text(value, limit):
         return False
 
 
-def _local_directory(value):
-    # Validate the broker's single picker receipt lexically, even on non-Windows hosts.
-    # Resolving or probing the directory here could itself cause network access.
-    if (
-        not _bounded_text(value, 4096)
-        or not re.match(r"^[A-Za-z]:[\\/]", value)
-        or re.search(r'[:<>"|?*\x00-\x1f\x7f-\x9f]', value[2:])
-    ):
-        return False
-    return all(
-        part and not part.endswith((".", " ")) and not _DEVICE.match(part)
-        for part in re.split(r"[\\/]", value[3:])
+def _choices(items, allowed):
+    return (
+        type(items) is list
+        and len(items) <= len(allowed)
+        and all(type(item) is str and item in allowed for item in items)
+        and len(set(items)) == len(items)
     )
 
 
@@ -88,21 +143,36 @@ def receipt(request, value):
         raise RuntimeError("Invalid workbench result")
     action = request["action"]
     if action == "capabilities":
-        languages = value.get("languages")
         if (
-            value.keys() != {"folder", "languages"}
+            value.keys() not in ({"folder", "languages"}, {"folder", "languages", "links"})
             or type(value["folder"]) is not bool
-            or type(languages) is not list
-            or len(languages) > len(_LANGUAGES)
-            or any(type(item) is not str or item not in _LANGUAGES for item in languages)
-            or len(set(languages)) != len(languages)
+            or not _choices(value["languages"], _LANGUAGES)
+            or ("links" in value and not _choices(value["links"], LINK_ACTIONS))
         ):
             raise RuntimeError("Invalid workbench capabilities")
-        return {"folder": value["folder"], "languages": list(languages)}
+        result = {"folder": value["folder"], "languages": list(value["languages"])}
+        if "links" in value:
+            result["links"] = list(value["links"])
+        return result
+    if action in LINK_ACTIONS:
+        # Only the bound broker can attest to the actual file or scene selection.
+        if type(value.get("action")) is not str or value["action"] != action:
+            raise RuntimeError("Unexpected workbench link receipt")
+        if action == "revealFile":
+            if value.keys() != {"action", "revealed"} or value["revealed"] is not True:
+                raise RuntimeError("Unconfirmed file selection")
+        elif (
+            value.keys() != {"action", "selected"}
+            or type(value["selected"]) is not str
+            or value["selected"] != request["object"]
+        ):
+            raise RuntimeError("Unconfirmed object selection")
+        return dict(value)
     if action == "pickFolder":
         directory = value.get("directory")
         if value.keys() != {"directory"} or (
-            directory is not None and not _local_directory(directory)
+            directory is not None
+            and (not _bounded_text(directory, 4096) or not _drive_parts(directory))
         ):
             raise RuntimeError("Invalid workbench directory")
         return {"directory": directory}
@@ -144,6 +214,7 @@ class Binding:
         self.frame = None
         self.folder = False
         self.languages = ()
+        self.links = ()
         self.recording = None
 
     def accepts(self, request):
@@ -154,6 +225,8 @@ class Binding:
             return self.recording is None or request["frameId"] != self.frame
         if request["frameId"] != self.frame:
             return False
+        if action in LINK_ACTIONS:
+            return self.recording is None and action in self.links
         if action == "pickFolder":
             return self.folder and self.recording is None
         if action == "start":
@@ -171,6 +244,7 @@ class Binding:
             self.frame = None
             self.folder = False
             self.languages = ()
+            self.links = ()
             return cancel
         if action == "start":
             # An unreadable reply can still mean the broker started recording.
@@ -182,6 +256,7 @@ class Binding:
             self.frame = request["frameId"]
             self.folder = result["folder"]
             self.languages = tuple(result["languages"])
+            self.links = tuple(result.get("links", ()))
         elif result.get("state") in _TERMINAL:
             self.receipts = object()
             self.recording = None

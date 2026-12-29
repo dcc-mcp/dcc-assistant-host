@@ -54,6 +54,10 @@ RECONNECT = bundle.Release(
 RECONNECT_SIZE = 19_908_080
 RECONNECT_MEMBERS = 112
 RECONNECT_EXPANDED = 21_844_254
+LINKS = bundle.Release("0.1.10", "c417708a7f2c1d30cb59cce274f2eb8d07c454e9d4ba8a3eb2eec379868fa241")
+LINKS_SIZE = 19_909_098
+LINKS_MEMBERS = 112
+LINKS_EXPANDED = 21_847_436
 _DEVICE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
 
 
@@ -116,66 +120,32 @@ def _candidate_files(archive):
     return _verified_files(archive, MOTION, SIZE, MEMBERS, EXPANDED)
 
 
-def _build_stream_files(archive):
-    """Check the pinned streaming input before generating its asset inventory."""
-    return _verified_files(archive, STREAM, STREAM_SIZE, STREAM_MEMBERS, STREAM_EXPANDED)
-
-
-def _build_workspace_files(archive):
-    """Validate the workspace release before the kit writes its per-file pins."""
-    return _verified_files(
-        archive, WORKSPACE, WORKSPACE_SIZE, WORKSPACE_MEMBERS, WORKSPACE_EXPANDED
+def reviewed_archives():
+    """Release, byte count, members and expansion cap used by both staging and runtime."""
+    return (
+        (STREAM, STREAM_SIZE, STREAM_MEMBERS, STREAM_EXPANDED),
+        (WORKSPACE, WORKSPACE_SIZE, WORKSPACE_MEMBERS, WORKSPACE_EXPANDED),
+        (UNIFIED, UNIFIED_SIZE, UNIFIED_MEMBERS, UNIFIED_EXPANDED),
+        (LINKED, LINKED_SIZE, LINKED_MEMBERS, LINKED_EXPANDED),
+        (FOCUS, FOCUS_SIZE, FOCUS_MEMBERS, FOCUS_EXPANDED),
+        (WORKBENCH, WORKBENCH_SIZE, WORKBENCH_MEMBERS, WORKBENCH_EXPANDED),
+        (RECONNECT, RECONNECT_SIZE, RECONNECT_MEMBERS, RECONNECT_EXPANDED),
+        (LINKS, LINKS_SIZE, LINKS_MEMBERS, LINKS_EXPANDED),
     )
 
 
-def _build_unified_files(archive):
-    """Authenticate the shared Agent UI release before generating the offline kit."""
-    return _verified_files(archive, UNIFIED, UNIFIED_SIZE, UNIFIED_MEMBERS, UNIFIED_EXPANDED)
-
-
-def _build_linked_files(archive):
-    """Authenticate the shared Desktop preference and streaming release."""
-    return _verified_files(archive, LINKED, LINKED_SIZE, LINKED_MEMBERS, LINKED_EXPANDED)
-
-
-def _build_focus_files(archive):
-    return _verified_files(archive, FOCUS, FOCUS_SIZE, FOCUS_MEMBERS, FOCUS_EXPANDED)
-
-
-def _build_workbench_files(archive):
-    return _verified_files(
-        archive, WORKBENCH, WORKBENCH_SIZE, WORKBENCH_MEMBERS, WORKBENCH_EXPANDED
-    )
-
-
-def _build_reconnect_files(archive):
-    return _verified_files(
-        archive, RECONNECT, RECONNECT_SIZE, RECONNECT_MEMBERS, RECONNECT_EXPANDED
-    )
+def read_reviewed(archive, release):
+    for pin, size, members, expanded in reviewed_archives():
+        if release == pin:
+            return _verified_files(archive, pin, size, members, expanded)
+    raise ValueError("Archive too large for this SDK release (size limit)")
 
 
 def read_pinned(archive, release):
     """Require both the installed release and its verified asset inventory."""
     if release is not bundle.PIN or type(release) is not bundle.Release:
         raise ValueError("Archive too large for this SDK release (size limit)")
-    if release == MOTION:
-        files = _candidate_files(archive)
-    elif release == STREAM:
-        files = _build_stream_files(archive)
-    elif release == WORKSPACE:
-        files = _build_workspace_files(archive)
-    elif release == LINKED:
-        files = _build_linked_files(archive)
-    elif release == FOCUS:
-        files = _build_focus_files(archive)
-    elif release == WORKBENCH:
-        files = _build_workbench_files(archive)
-    elif release == RECONNECT:
-        files = _build_reconnect_files(archive)
-    elif release == UNIFIED:
-        files = _build_unified_files(archive)
-    else:
-        raise ValueError("Archive too large for this SDK release (size limit)")
+    files = _candidate_files(archive) if release == MOTION else read_reviewed(archive, release)
     if {name: hashlib.sha256(data).hexdigest() for name, data in files.items()} != bundle._ASSETS:
         raise ValueError("Web archive does not match the SDK per-file pins")
     return files

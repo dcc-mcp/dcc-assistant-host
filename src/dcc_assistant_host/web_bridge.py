@@ -100,12 +100,34 @@ _BOOTSTRAP = r"""
   const chooseWorkspace = sessionId => invoke({type: 'chooseWorkspace', sessionId});
   const clearWorkspace = (sessionId, workspaceId) =>
     invoke({type: 'clearWorkspace', sessionId, workspaceId});
+  const linkActions = WORKBENCH_LINK_ACTIONS;
+  let linkScope = null;
+  let linkPending = false;
+  const panelFrame = port => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const expected = new URL('http://127.0.0.1:' + port).origin;
+    const frames = Array.from(root.querySelectorAll('iframe')).filter(frame => {
+      if (!frame.isConnected || !frame.contentWindow || frame.hasAttribute('srcdoc')) return false;
+      try {
+        const src = new URL(frame.src);
+        return src.protocol === 'http:' && !src.username && !src.password
+          && src.origin === expected;
+      } catch (_) { return false; }
+    });
+    return frames.length === 1 ? frames[0] : null;
+  };
+  const currentFrame = scope => scope && scope === linkScope && scope.frame
+    && scope.frame === panelFrame(scope.port) && scope.frame.contentWindow === scope.source
+    && scope.frame.src === scope.src;
   const workbenchInput = async request => {
     if (window.top !== window || !request || typeof request !== 'object' || Array.isArray(request))
       throw new Error('Workbench input is unavailable');
     const wire = {...request};
     const keys = ['version', 'port', 'webSha256', 'frameId', 'action'];
+    const link = linkActions.includes(wire.action);
     if (['start', 'read', 'finish', 'cancel'].includes(wire.action)) keys.push('recordingId');
+    else if (link && wire.action === 'revealFile') keys.push('path');
+    else if (link && wire.action === 'selectObject') keys.push('scene', 'object');
     else if (wire.action !== 'pickFolder' && wire.action !== 'capabilities')
       throw new Error('Invalid workbench action');
     if (wire.action === 'start') keys.push('language');
@@ -113,18 +135,44 @@ _BOOTSTRAP = r"""
         !keys.every(key => Object.prototype.hasOwnProperty.call(wire, key)
           && typeof wire[key] === (key === 'port' || key === 'version' ? 'number' : 'string')))
       throw new Error('Invalid workbench fields');
-    // The reviewed parent checks the originating frame and trusted MessagePort.
-    // Sample activation before crossing the asynchronous native boundary.
-    if (wire.action === 'pickFolder' || wire.action === 'start') {
+    // The reviewed child owns the trusted click/keyboard event. The parent verifies
+    // its MessagePort. Sample browser activation here before the first await.
+    if (wire.action === 'pickFolder' || wire.action === 'start' || link) {
       const frame = document.activeElement;
       if (document.visibilityState !== 'visible' || !document.hasFocus()
           || navigator.userActivation?.isActive !== true || frame?.tagName !== 'IFRAME'
           || new URL(frame.src).origin !== new URL('http://127.0.0.1:' + wire.port).origin)
         throw new Error('Workbench input requires a focused user action');
+      if (link && (!currentFrame(linkScope) || linkScope.frame !== frame
+          || wire.frameId !== linkScope.frameId || wire.port !== linkScope.port
+          || wire.webSha256 !== linkScope.webSha256 || !linkScope.actions.includes(wire.action)))
+        throw new Error('Workbench link is unavailable');
     }
-    const value = await invoke({type: 'workbenchInput', request: wire});
-    if (window.location.href !== entry) throw new Error('Assistant document changed');
-    return value;
+    const negotiate = wire.action === 'capabilities' && linkActions.length > 0;
+    if (negotiate) {
+      const frame = panelFrame(wire.port);
+      linkScope = {...wire, frame, source:frame?.contentWindow, src:frame?.src, actions:[]};
+    }
+    const scope = linkScope;
+    if (linkPending && !negotiate) throw new Error('Workbench link in progress');
+    if (link) linkPending = true;
+    try {
+      const value = await invoke({type: 'workbenchInput', request: wire});
+      if (window.location.href !== entry) throw new Error('Assistant document changed');
+      if (negotiate && value.links) {
+        if (!currentFrame(scope)) throw new Error('Workbench frame changed');
+        scope.actions = value.links.slice();
+      }
+      if (link) {
+        if (!currentFrame(scope) || value?.action !== wire.action || Object.keys(value).length !== 2
+            || (wire.action === 'revealFile' ? value.revealed !== true
+                                            : value.selected !== wire.object))
+          throw new Error('Unconfirmed workbench link');
+      }
+      return value;
+    } finally {
+      if (link) linkPending = false;
+    }
   };
   const dictation = async intent => {
     if (!intent || typeof intent !== 'object' || Array.isArray(intent)
@@ -191,11 +239,15 @@ _BOOTSTRAP = r"""
       WORKBENCH_INPUT_METHOD
       postRunInput: request => invoke({type: 'postRunInput', request}),
       dispatch: intent => {
-        if (intent.type === 'postRunInput') throw new Error('Use the dedicated input operation');
-        if (intent.type === 'workbenchInput') throw new Error('Use the dedicated input operation');
-        return invoke(intent);
+        // Snapshot the discriminator once. A getter or toJSON must not turn a
+        // generic dispatch (including the retryable read) into a privileged input.
+        const wire = {...intent};
+        if (typeof wire.type !== 'string' || 'toJSON' in wire
+            || wire.type === 'postRunInput' || wire.type === 'workbenchInput')
+          throw new Error('Use the dedicated input operation');
+        return invoke(wire);
       },
-    }, {surface: HOST_SURFACE});
+    }, {surface: HOST_SURFACE, linked: LINKED_PANEL});
     window.addEventListener('pagehide', unmount, {once: true});
   } catch (error) {
     delete window[mountKey];
@@ -233,6 +285,12 @@ def _send_fits(intent):
     return len(desktop.encode_composer_request(intent)) <= remaining
 
 
+class _Lease(NamedTuple):
+    created: float
+    read_only: bool
+    input_action: str
+
+
 class _WorkbenchReceipt(NamedTuple):
     document: object
     generation: object
@@ -242,7 +300,7 @@ class _WorkbenchReceipt(NamedTuple):
 class WebBridge:
     """Keep bounded transport work off the host UI thread and release it on close."""
 
-    def __init__(self, view, url, instance_id, transport, read_context, host_surface):
+    def __init__(self, view, url, instance_id, transport, read_context, host_surface, linked=False):
         self._view = view
         self._url = url
         self._instance_id = canonical_id(instance_id)
@@ -261,9 +319,11 @@ class WebBridge:
         )
         self._read_context = read_context
         self._host_surface = host_surface
+        self._linked_panel = linked is True
         self._requests = {}
         self._leases = {}
         self._input_document = None
+        self._input_frame = None
         self._lock = threading.Lock()
         self._closed = False
         self._ready = False
@@ -289,6 +349,9 @@ class WebBridge:
 
     def bootstrap_script(self, packaged_document=False):
         """Compose the startup script for the native host's fenced document."""
+        links = (
+            self._input_protocol.supported_links(self._host_surface) if self._input_protocol else ()
+        )
         return (
             _BOOTSTRAP.replace(
                 "ENTRY", "window.location.href" if packaged_document else json.dumps(self._url)
@@ -300,6 +363,8 @@ class WebBridge:
             .replace("INSTANCE", json.dumps(self._instance_id))
             .replace("NONCE", json.dumps(self._nonce))
             .replace("HOST_SURFACE", json.dumps(self._host_surface))
+            .replace("LINKED_PANEL", json.dumps(self._linked_panel))
+            .replace("WORKBENCH_LINK_ACTIONS", json.dumps(links))
             .replace("WORKBENCH_INPUT_METHOD", "workbenchInput," if self._input_protocol else "")
             .replace("DICTATION_UUID_RE", "^" + _DICTATION_UUID + "$")
             .replace("DICTATION_STATE_RE", "^" + _DICTATION_STATES + "$")
@@ -324,6 +389,7 @@ class WebBridge:
     def _retire_workbench(self):
         if self._input_document is not None:
             self._input_document = None
+            self._input_frame = None
             if not self._closed:
                 self._worker.submit(self._transport.stop_workbench_input)
 
@@ -335,18 +401,34 @@ class WebBridge:
                 raise RuntimeError("Assistant request expired")
         return self._transport.call(intent)
 
-    def _call_workbench(self, intent, document, generation):
-        # A queued action cannot inherit a newer grant or frame handshake.
-        if (
-            self._input_document is not document
-            or self._transport.workbench_input_generation() is not generation
-        ):
-            raise RuntimeError("Workbench input expired")
+    def _call_workbench(self, ticket, intent, document, generation):
+        # A link must not start after its caller's collection window has ended.
+        with self._lock:
+            lease = self._leases.get(ticket)
+            if (
+                lease is None
+                or self._input_document is not document
+                or self._transport.workbench_input_generation() is not generation
+                or (
+                    lease.input_action in self._input_protocol.LINK_ACTIONS
+                    and monotonic() - lease.created >= _COLLECT_TIMEOUT
+                )
+            ):
+                raise RuntimeError("Workbench input expired")
         result = self._transport.call(intent)
+        receipt = self._input_protocol.receipt(intent["request"], result)
+        if intent["request"]["action"] == "capabilities" and self._input_protocol.supported_links(
+            self._host_surface
+        ):
+            with self._lock:
+                if self._input_document is document:
+                    document = object()
+                    self._input_document = document
+                    self._input_frame = intent["request"]["frameId"]
         return _WorkbenchReceipt(
             document,
             self._transport.workbench_input_generation(receipt=True),
-            self._input_protocol.receipt(intent["request"], result),
+            receipt,
         )
 
     def replace_document(self, view, url):
@@ -360,7 +442,7 @@ class WebBridge:
         with self._lock:
             if self._closed or not self._check_registration():
                 raise RuntimeError("The current host registration is unavailable")
-            if any(not read_only for _, read_only in self._leases.values()):
+            if any(not lease.read_only for lease in self._leases.values()):
                 raise RuntimeError("Finish pending Assistant actions before changing views")
             self._discard_document()
             self._view = view
@@ -426,13 +508,28 @@ class WebBridge:
         if len(self._requests) < _MAX_OUTSTANDING:
             return
         now = monotonic()
-        for ticket, (created, read_only) in list(self._leases.items()):
-            age = now - created
+        for ticket, lease in list(self._leases.items()):
+            age = now - lease.created
             expired = age >= _COLLECT_TIMEOUT
-            superseded = read_only and operation == "read" and age >= _SUPERSEDED_READ_AGE
+            superseded = lease.read_only and operation == "read" and age >= _SUPERSEDED_READ_AGE
             if (expired or superseded) and self._requests[ticket].done():
                 del self._requests[ticket]
                 del self._leases[ticket]
+
+    def _input_generation(self, payload):
+        # A queued gesture must not wait out an active recording or another link.
+        action = payload["action"]
+        links = self._input_protocol.LINK_ACTIONS
+        if action != "capabilities":
+            for ticket, lease in self._leases.items():
+                if lease.input_action and (action in links or lease.input_action in links):
+                    if not self._requests[ticket].done():
+                        return None
+        if action in links:
+            if action not in self._input_protocol.supported_links(self._host_surface):
+                return None
+            return self._transport.workbench_input_generation(link=payload)
+        return self._transport.workbench_input_generation()
 
     def submit(self, intent, nonce):
         if type(intent) is not dict:
@@ -514,19 +611,38 @@ class WebBridge:
             if len(self._requests) >= _MAX_OUTSTANDING:
                 return None
             ticket = uuid4().hex
+            input_action = ""
             if operation == "workbenchInput":
-                generation = self._transport.workbench_input_generation()
+                input_action = intent["request"]["action"]
+                generation = self._input_generation(intent["request"])
                 if generation is None:
                     return None
-                if self._input_document is None:
+                # Retire queued links as soon as a replacement frame handshakes.
+                frame_id = intent["request"]["frameId"]
+                pending_same_frame_start = (
+                    input_action == "capabilities"
+                    and frame_id == self._input_frame
+                    and any(lease.input_action == "start" for lease in self._leases.values())
+                )
+                if self._input_document is None or (
+                    input_action == "capabilities"
+                    and self._input_protocol.supported_links(self._host_surface)
+                    and not pending_same_frame_start
+                ):
                     self._input_document = object()
+                    if input_action in ("capabilities", "start"):
+                        self._input_frame = frame_id
+                elif input_action == "start":
+                    self._input_frame = frame_id
                 request = self._worker.submit(
-                    self._call_workbench, intent, self._input_document, generation
+                    self._call_workbench, ticket, intent, self._input_document, generation
                 )
             else:
                 request = self._worker.submit(self._call_registered, ticket, dict(intent))
             self._requests[ticket] = request
-            self._leases[ticket] = (monotonic(), operation in ("read", "progress"))
+            self._leases[ticket] = _Lease(
+                monotonic(), operation in ("read", "progress"), input_action
+            )
             return ticket
 
     def collect(self, ticket, nonce):
@@ -543,7 +659,10 @@ class WebBridge:
                 return {"status": "pending"}
             if registration is False:
                 return {"status": "failed"}
-            if registration is None and monotonic() - self._leases[ticket][0] < _COLLECT_TIMEOUT:
+            if (
+                registration is None
+                and monotonic() - self._leases[ticket].created < _COLLECT_TIMEOUT
+            ):
                 return {"status": "pending"}
             del self._requests[ticket]
             del self._leases[ticket]

@@ -4,7 +4,7 @@ One Python bridge for the DCC Buddy panel in Maya, Houdini, 3ds Max, Blender and
 
 ## Unified preview
 
-The [workspace build](docs/build.md#build-the-unified-agent-ui) defaults to the verified 0.1.6 ZIP with scoped follow-ups. Use GitHub CLI for the pinned CI download or supply the exact archive offline. The standalone SDK wheel keeps its separate 0.1.0 baseline.
+The [workspace build](docs/build.md#build-the-unified-agent-ui) defaults to the verified 0.1.10 ZIP from the main build. Use GitHub CLI for the pinned CI download or supply the exact archive offline. The standalone SDK wheel keeps its separate 0.1.0 baseline.
 The SDK supports local dictation, optional Code projects, streaming progress,
 safe reconnection and explicit Maya inspection. The default wheel remains
 pinned to the baseline until a selected kit is assembled. See the

@@ -128,6 +128,7 @@ class DesktopUITests(unittest.TestCase):
         return desktop_ui.prewarm().result(timeout=20)
 
     def link(self):
+        self._patch(patch.object(bundle, "LINKED_KIT", True, create=True))
         marker = self.package / "linked-ui.sha256"
         marker.write_bytes((self.pin.sha256 + "\n").encode("ascii"))
         return marker
@@ -146,7 +147,9 @@ class DesktopUITests(unittest.TestCase):
         self.launch.side_effect = record_launch
         page = desktop_ui.LinkedPage(SourceContext(instance, "maya-panel", "maya"))
         self.assertIsNone(page.submit().result(timeout=5))
+        self.assertEqual(page.stage, "starting")
         self.assertIsNone(page.submit().result(timeout=5))
+        self.assertEqual(page.stage, "waiting")
         self.launch.assert_called_once_with("maya", instance, os.getpid())
         self.assertIs(type(self.launch.call_args[0][2]), int)
         self.assertIsNot(threads[0], threading.current_thread())
@@ -154,6 +157,31 @@ class DesktopUITests(unittest.TestCase):
         entry = page.submit().result(timeout=5)
         self.assertEqual(entry, bundle.packaged_entry())
         self.assertEqual(len(self.requests), 1)
+
+    def test_download_and_verification_status_follow_the_real_transfer(self):
+        self.link()
+        page = desktop_ui.LinkedPage(None)
+        self.respond.clear()
+        downloading = threading.Event()
+        progress = page._progress
+
+        def observe(stage):
+            progress(stage)
+            if stage == "downloading":
+                downloading.set()
+
+        page._progress = observe
+        result = page.submit()
+        try:
+            self.assertTrue(self.received.wait(5))
+            self.assertTrue(downloading.wait(5))
+            self.assertEqual(page.stage, "downloading")
+            self.assertFalse(result.done())
+        finally:
+            self.respond.set()
+        self.assertEqual(result.result(timeout=5), desktop_ui.cached_entry())
+        self.assertEqual(page.stage, "verifying")
+        self.launch.assert_not_called()
 
     def test_no_wake_for_prewarm_sync_lookup_or_disabled_activation(self):
         self.link()
@@ -277,17 +305,162 @@ class DesktopUITests(unittest.TestCase):
         response.read1.assert_called_once()
         self.launch.assert_not_called()
 
-    def test_hot_linked_panel_revalidates_the_cache_without_contacting_desktop(self):
+    def test_hot_linked_panel_returns_while_the_one_offline_wake_is_pending(self):
         self.link()
         entry = self.warm()
         self.stop_desktop()
-        with patch.object(desktop, "desktop_endpoint", side_effect=AssertionError):
-            page = desktop_ui.LinkedPage(None)
+        wake, release = threading.Event(), threading.Event()
+
+        def start():
+            wake.set()
+            return release.wait(5)
+
+        self.launch.side_effect = start
+        page = desktop_ui.LinkedPage(None)
+        try:
             self.assertEqual(page.submit().result(timeout=5), entry)
-            (entry.parent / "unexpected").write_bytes(b"other")
+            self.assertTrue(wake.wait(2))
+            self.assertEqual(page.submit().result(timeout=2), entry)
+        finally:
+            release.set()
+        self.launch.assert_called_once_with()
+        (entry.parent / "unexpected").write_bytes(b"other")
+        with patch.object(desktop, "desktop_endpoint", side_effect=AssertionError):
             with self.assertRaises(bundle.NotReady):
-                page.submit().result(timeout=5)
+                desktop_ui.LinkedPage(None).submit().result(timeout=5)
+        self.launch.assert_called_once_with()
+
+    def test_hot_online_check_is_one_shot_even_if_desktop_exits(self):
+        self.link()
+        entry = self.warm()
+        page = desktop_ui.LinkedPage(None)
+        with patch("socket.create_connection") as probe:
+            self.assertEqual(page.submit().result(timeout=5), entry)
+            desktop_ui._activation.submit(lambda: None).result(timeout=5)
+            probe.assert_called_once_with(("127.0.0.1", self.server.server_port), timeout=3)
+            self.stop_desktop()
+            self.assertEqual(page.submit().result(timeout=5), entry)
+            desktop_ui._activation.submit(lambda: None).result(timeout=5)
+        self.assertEqual(len(self.requests), 1)
         self.launch.assert_not_called()
+
+    def test_cancel_during_hot_probe_cannot_wake_desktop(self):
+        self.link()
+        entry = self.warm()
+        page = desktop_ui.LinkedPage(None)
+        probing, release = threading.Event(), threading.Event()
+
+        def refused(*args, **kwargs):
+            probing.set()
+            release.wait(5)
+            raise ConnectionRefusedError
+
+        with patch("socket.create_connection", side_effect=refused):
+            try:
+                self.assertEqual(page.submit().result(timeout=5), entry)
+                self.assertTrue(probing.wait(2))
+                page.cancel()
+            finally:
+                release.set()
+            desktop_ui._activation.submit(lambda: None).result(timeout=5)
+        self.launch.assert_not_called()
+
+    def test_cache_lookup_queues_delivery_without_disk_io_or_mounting_on_the_worker(self):
+        self.link()
+        entry = self.warm()
+        posted, threads = threading.Event(), []
+        marker = desktop_ui._linked_marker
+
+        def lookup():
+            threads.append(threading.current_thread())
+            return marker()
+
+        def queue(timer, signal, connection):
+            posted.set()
+
+        with patch.object(desktop_ui, "_linked_marker", side_effect=lookup):
+            panel, tick, create, shared = self._open_qt_panel()
+            core = sys.modules["qtpy"].QtCore
+            core.QMetaObject.invokeMethod.side_effect = queue
+            self.respond.clear()
+            gate = desktop_ui._worker.submit(self.respond.wait, 5)
+            try:
+                panel.assistant.host_shown()
+                core.QTimer.return_value.start.assert_called_with(0)
+                tick()
+                create.assert_not_called()
+            finally:
+                self.respond.set()
+                gate.result(timeout=5)
+            self.assertTrue(posted.wait(5))
+            create.assert_not_called()
+            tick()
+            self.assertEqual(create.call_args[1]["frontend"], entry)
+            self.assertTrue(panel.assistant.loading)
+            shared.return_value.startup_state = "ready"
+            tick()
+            self.assertFalse(panel.assistant.loading)
+            desktop_ui._activation.submit(lambda: None).result(timeout=5)
+        self.assertTrue(threads)
+        self.assertNotIn(threading.current_thread(), threads)
+        self.launch.assert_not_called()
+
+    def test_full_kit_keeps_synchronous_route_without_a_marker_stat(self):
+        with patch.object(desktop_ui, "_linked_marker", side_effect=AssertionError):
+            self.assertIsNone(qt_assistant_panel.linked_panel(None, None, None, None, None))
+            with patch.object(bundle, "LINKED_KIT", True, create=True):
+                self.assertTrue(desktop_ui.is_linked())
+            with patch.object(bundle, "LINKED_KIT", "true", create=True):
+                self.assertFalse(desktop_ui.is_linked())
+
+    def test_compact_feedback_survives_show_and_hides_only_after_confirmation(self):
+        self.link()
+        panel, tick, create, shared = self._open_qt_panel()
+        widgets = sys.modules["qtpy"].QtWidgets
+        bar = widgets.QLabel.return_value
+        shared.return_value.startup_state = "connecting"
+        with patch.object(qt_assistant_panel, "monotonic", return_value=10) as now:
+            panel.assistant.host_shown()
+            tick()
+            desktop_ui._worker.submit(lambda: None).result(timeout=5)
+            tick()
+            create.assert_called_once()
+            tick()
+            widgets.QLabel.assert_called_once()
+            bar.setWordWrap.assert_called_once_with(True)
+            bar.setText.assert_called_once_with("Opening chat…")
+            now.return_value = 10.2
+            tick()
+            bar.setText.assert_called_with("Connecting to this scene…")
+            bar.deleteLater.assert_not_called()
+            shared.return_value.startup_state = "ready"
+            tick()
+            bar.deleteLater.assert_called_once_with()
+
+    def test_compact_messages_are_plain_and_localized_without_fake_progress(self):
+        for language, cancel, retry in (
+            ("cn", "取消", "重试"),
+            ("en", "Cancel", "Retry"),
+            ("ja-JP", "キャンセル", "再試行"),
+        ):
+            with self.subTest(language=language):
+                qt = SimpleNamespace(QtCore=Mock(), QtWidgets=Mock())
+                with patch.dict(sys.modules, qtpy=qt), patch.object(
+                    desktop_ui, "is_linked", return_value=True
+                ):
+                    panel = qt_assistant_panel.linked_panel(
+                        Mock(), Mock(), Mock(), Mock(), Mock(), language=language
+                    )
+                    panel.host_shown()
+                    qt.QtWidgets.QPushButton.return_value.setText.assert_called_with(cancel)
+                    panel.cancel()
+                    qt.QtWidgets.QPushButton.return_value.setText.assert_called_with(retry)
+                    panel.close()
+        for messages in qt_assistant_panel._MESSAGES.values():
+            self.assertEqual(len(messages), 3)
+            for message in messages:
+                self.assertTrue(message.strip())
+                self.assertFalse(set("<>%\n") & set(message))
 
     def test_cancelled_transfer_cannot_publish_or_cancel_an_independent_prewarm(self):
         self.link()

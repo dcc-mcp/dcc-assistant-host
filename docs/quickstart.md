@@ -21,7 +21,7 @@ Use the same installer and a fresh trusted manifest for upgrades. Close the pane
 
 ## Match the native runtime
 
-The selected source commits are in `integration-lock.json`. Follow [the Core guide for Maya](core-runtime.md) and [the AuroraView guide for Qt hosts](auroraview-runtime.md). The 0.1.6 kit uses the official AuroraView 0.5.24 wheel for the editor's Python ABI. Verify the first AuroraView package on the editor's search path if the panel reports missing QtPy despite an existing Qt binding. Prepare these dependencies outside the installed kit. See the [source repository](https://github.com/dcc-mcp/dcc-assistant-host) for the build tools.
+The selected source commits are in `integration-lock.json`. Follow [the Core guide for Maya](core-runtime.md) and [the AuroraView guide for Qt hosts](auroraview-runtime.md). The 0.1.10 kit uses the official AuroraView 0.5.24 wheel for the editor's Python ABI. Verify the first AuroraView package on the editor's search path if the panel reports missing QtPy despite an existing Qt binding. Prepare these dependencies outside the installed kit. See the [source repository](https://github.com/dcc-mcp/dcc-assistant-host) for the build tools.
 
 ### Maya with a preloaded Core
 
@@ -77,6 +77,40 @@ import os, runpy
 root = Path(os.environ["LOCALAPPDATA"]) / "DCC-Buddy" / "current"
 runpy.run_path(str(root / "launch" / "open_maya.py"))
 ```
+
+## Reconnect a linked panel
+
+On Windows the matching Desktop installer registers the per-user
+`dcc-buddy://launch` handler if the protocol is free. Open the assistant
+inside the editor. When Desktop is absent, the panel can request one
+background launch. To keep startup manual, set
+`DCC_BUDDY_LAUNCH_DESKTOP=0` in the editor process before loading the panel.
+If Windows has no handler, open the matching Desktop yourself. Cancel or
+retry from the native startup controls. Relaunching Desktop lets the panel
+recheck its existing registration without restarting the editor.
+
+The protocol starts or reveals Desktop. It grants no access to a scene.
+An editor must still prove its process ID and complete instance UUID.
+Check the displayed target before sending or selecting an object. A previous
+write is never replayed after a restart. If an earlier result is uncertain,
+inspect that scene before deciding whether to issue a new command.
+
+## Choose an engine and model
+
+In the linked Desktop workbench, open the model button below the message.
+The list belongs to the selected agent. A manifest with an explicit
+`models` list restricts the picker to those entries. To use local discovery
+for the built-in Claude runner, use `discover_models: true` without a
+`models` field. Configure the account in its own client. Never place
+tokens in a launch URL, chat message or project file.
+
+Choose an available engine for the current conversation or open a separate
+chat with a compatible registered agent. DCC actions require a runtime that
+can enforce the editor binding. A text-only engine cannot take over a scene.
+A live execution model affects the next task after confirmation. Real-time
+speech settings apply when connecting or reconnecting. Dictation is separate.
+Packaged chat and standalone installs expose only the capabilities advertised
+by their broker and host adapter.
 
 ## Inspect an installation
 

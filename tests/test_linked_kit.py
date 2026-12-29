@@ -172,7 +172,8 @@ class LinkedKitTests(unittest.TestCase):
             self.assertNotIn("_native", name)
             self.assertFalse(name.endswith((".zip", ".exe", ".html", ".js", ".pyc")))
         self.assertIn("python/maya_assistant/diagnostics.py", package.files)
-        if package.meta["web"]["version"] in ("0.1.8", "0.1.9"):
+        self.assertIn(b"LINKED_KIT = True", (self.source / (SDK + "bundle.py")).read_bytes())
+        if package.meta["web"]["version"] in ("0.1.8", "0.1.9", "0.1.10"):
             self.assertIn(SDK + "workbench_input.py", package.files)
         self.assertIn("licenses/dcc-assistant-web/legal/THIRD-PARTY-NOTICES.txt", package.files)
         self.assertEqual(

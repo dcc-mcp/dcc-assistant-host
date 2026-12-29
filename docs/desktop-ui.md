@@ -26,7 +26,7 @@ installation. Use a dedicated prefix and a normal user account. The following
 PowerShell example assumes `$trustedZipSha256` and `$linkedPin` are set.
 
 ```powershell
-$zip = (Resolve-Path .\DCC-Buddy-Maya-Linked-0.1.9.zip).Path
+$zip = (Resolve-Path .\DCC-Buddy-Maya-Linked-0.1.10.zip).Path
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $trustedZipSha256) {
     throw 'Unexpected linked ZIP'
 }
@@ -83,7 +83,7 @@ Extract a trusted offline kit after verifying its ZIP. Pass the original
 manifest digest from its independent build record. Use a new output file.
 
 ```powershell
-vx python -I -S -B tools/make_linked_kit.py --source "$fullRoot" --manifest-sha256 "$fullPin" --host maya --output .\DCC-Buddy-Maya-Linked-0.1.9.zip
+vx python -I -S -B tools/make_linked_kit.py --source "$fullRoot" --manifest-sha256 "$fullPin" --host maya --output .\DCC-Buddy-Maya-Linked-0.1.10.zip
 ```
 
 Repeat `--host` or omit it to select all available Qt hosts. Publish the ZIP and
@@ -216,3 +216,18 @@ vx python@3.7.9 -I -S -B -m unittest discover -s tests -p test_desktop_ui.py -v
 vx python@3.7.9 -I -S -B -m unittest discover -s tests -p test_linked_kit.py -v
 vx just check
 ```
+
+
+## Open a reply target
+
+A linked workbench negotiates actions with the local Desktop for the current
+document, panel frame and editor. The 0.1.10 build can reveal an existing file
+in the native file manager inside a project chosen for this frame. It can also
+reveal the bound Maya scene. The action never executes the file. Maya object
+links require a unique transform in the same scene. A click asks the registered
+instance to replace its selection, then reads the selection back. Ambiguous
+matches, an expired frame and a changed file stop the action.
+
+Only a deliberate click may start either operation. A late or missing receipt
+does not cause a second selection. Older releases and hosts without negotiated
+support keep the reply text readable without offering that action.

@@ -31,6 +31,12 @@ HINT = {
 }
 CAPS = {"folder": True, "languages": ["en-US", "zh-CN"]}
 ACTIONS = ("capabilities", "pickFolder", "start", "read", "finish", "cancel")
+LINK_PIN = bundle.Release("0.1.10", PIN.sha256)
+LINKS = ["revealFile", "selectObject"]
+FILE = {"path": r"C:\项目\Shot 01\render.exr"}
+NODE = {"scene": "d:/工作/Shot 01/test.ma", "object": "|root|asset:rig:arm_L|shape01"}
+REVEALED = {"action": "revealFile", "revealed": True}
+SELECTED = {"action": "selectObject", "selected": NODE["object"]}
 
 
 def wire(action, **patches):
@@ -91,6 +97,180 @@ def bad_requests():
 
 
 class ContractTests(unittest.TestCase):
+    def test_only_literal_link_fields_and_bounded_utf8_paths(self):
+        limit = "C:/" + ("a" * 200 + "/") * 5 + "中" * 4 + "x.ma"
+        self.assertEqual(len(limit.encode("utf-8")), 1024)
+        for path in (limit, NODE["scene"], r"C:\working folder\动画.MB"):
+            for request in (
+                wire("revealFile", path=path),
+                wire("selectObject", **dict(NODE, scene=path)),
+            ):
+                self.assertEqual(workbench_input.checked_payload(request), request)
+        for path in (
+            None,
+            True,
+            {},
+            [],
+            "",
+            "C:/",
+            "C:relative.ma",
+            "/tmp/test.ma",
+            "file:///C:/a.ma",
+            r"\\server\share\a.ma",
+            r"\\?\C:\a.ma",
+            r"\\.\pipe\a.ma",
+            "//?/C:/a.ma",
+            "C://a.ma",
+            "c:/./a.ma",
+            "C:/../a.ma",
+            "C:/foo/.. /a.ma",
+            "C:/x/ /a.ma",
+            r"C:/work\mixed.ma",
+            "C:/ leading/a.ma",
+            "C:/a\u2028.ma",
+            "C:/a//b.ma",
+            "C:/a./b.ma",
+            "C:/a /b.ma",
+            "C:/a.ma/",
+            "C:/a.ma ",
+            "C:/a.ma.",
+            "C:/a.ma:note.ma",
+            "C:/a:b/test.ma",
+            "C:/d:/a.ma",
+            "C:/nul.txt/a.ma",
+            "C:/CON .ma",
+            "C:/aux/a.ma",
+            "C:/lpt9.ma",
+            "C:/com¹.ma",
+            "C:/ConOut$.ma",
+            "C:/Clock$.ma",
+            "C:/a?.ma",
+            "C:/a*.ma",
+            "C:/a|b.ma",
+            "C:/a<b.ma",
+            "C:/a>b.ma",
+            "C:/a'b.ma",
+            'C:/a"b.ma',
+            "C:/a\x60b.ma",
+            "C:/\x00.ma",
+            "C:/\n.ma",
+            "C:/\x7f.ma",
+            "C:/\u0085.ma",
+            "C:/\u202e.ma",
+            "C:/\ud800.ma",
+            limit[:-3] + "x.ma",
+        ):
+            for request in (
+                wire("revealFile", path=path),
+                wire("selectObject", scene=path, object="a"),
+            ):
+                with self.subTest(request=request), self.assertRaises(ValueError):
+                    workbench_input.checked_payload(request)
+        for path in ("C:/a", "C:/.ma", "C:/a.mb.py", "C:/a.ma/b.txt", "C:/scene.mel"):
+            with self.assertRaises(ValueError):
+                workbench_input.checked_payload(wire("selectObject", scene=path, object="a"))
+
+    def test_maya_links_only_allow_exact_node_names_or_absolute_dag_paths(self):
+        for name in ("_x2", "rig:a:b", "|world", NODE["object"], "A" * 256):
+            request = wire("selectObject", scene=NODE["scene"], object=name)
+            self.assertEqual(workbench_input.checked_payload(request), request)
+        for name in (
+            None,
+            False,
+            [],
+            "",
+            "a" * 257,
+            "1a",
+            "a:2",
+            ":a",
+            "a:",
+            "a::b",
+            "a|b",
+            "|",
+            "||b",
+            "|a||b",
+            "|a|",
+            "|x|:y",
+            "*",
+            "a?",
+            "a.b",
+            "a.vtx[0:2]",
+            "a[0]",
+            "a b",
+            " x",
+            "x\n",
+            "x\u0000",
+            "a/../b",
+            "a-b",
+            "组",
+            "a;delete",
+            "\u0060cmd\u0060",
+            "cmds.select('x')",
+            "$a",
+            "a()",
+            "x,y",
+            "a\\b",
+            "\udfff",
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                workbench_input.checked_payload(
+                    wire("selectObject", scene=NODE["scene"], object=name)
+                )
+
+    def test_link_requests_and_receipts_have_closed_shapes(self):
+        for request, result, wrong in (
+            (wire("revealFile", **FILE), REVEALED, [{"revealed": 1}, {"revealed": False}]),
+            (wire("selectObject", **NODE), SELECTED, [{"selected": "shape01"}, {"selected": True}]),
+        ):
+            self.assertEqual(workbench_input.receipt(request, result), result)
+            for key in request:
+                with self.assertRaises(ValueError):
+                    workbench_input.checked_payload({k: v for k, v in request.items() if k != key})
+            for key in (
+                "pid",
+                "instanceId",
+                "command",
+                "url",
+                "script",
+                "grant",
+                "trusted",
+                "isTrusted",
+                "recordingId",
+                "actionId",
+                "token",
+                "scene",
+                "object",
+                "path",
+            ):
+                if key not in request:
+                    with self.assertRaises(ValueError):
+                        workbench_input.checked_payload({**request, key: "private"})
+            for data in (
+                {},
+                None,
+                True,
+                {"ok": True},
+                {"action": request["action"]},
+                {**result, "action": "other"},
+                {**result, "path": "private"},
+                {**result, "pid": 42},
+                *({**result, **change} for change in wrong),
+            ):
+                with self.subTest(data=data), self.assertRaises(RuntimeError):
+                    workbench_input.receipt(request, data)
+
+    def test_link_capability_list_is_optional_closed_and_detached(self):
+        request = wire("capabilities")
+        self.assertEqual(workbench_input.receipt(request, CAPS), CAPS)
+        for links in ([], LINKS[:1], LINKS[1:], LINKS, LINKS[::-1]):
+            data = dict(CAPS, links=links)
+            result = workbench_input.receipt(request, data)
+            self.assertEqual(result, data)
+            self.assertIsNot(result["links"], links)
+        for links in (None, "revealFile", {}, [[]], ["selectObject"] * 2, ["open"], [*LINKS, "x"]):
+            with self.subTest(links=links), self.assertRaises(RuntimeError):
+                workbench_input.receipt(request, dict(CAPS, links=links))
+
     def test_only_exact_flat_objects_and_canonical_ids(self):
         for action in ACTIONS:
             request = wire(action)
@@ -273,6 +453,14 @@ class NativeInputTests(unittest.TestCase):
     def posted(self):
         return [data["action"] for op, data in self.calls if op == "workbenchInput"]
 
+    def enable_links(self, links=LINKS):
+        self.use(patch.object(bundle, "PIN", LINK_PIN))
+        self.responses.update(
+            capabilities=dict(CAPS, links=list(links)), revealFile=REVEALED, selectObject=SELECTED
+        )
+        self.read()
+        return self.send("capabilities")
+
     def bridge(self):
         self.context = SimpleNamespace(instance_id=INSTANCE, dcc="maya")
         bridge = WebBridge(
@@ -287,6 +475,233 @@ class NativeInputTests(unittest.TestCase):
         self.addCleanup(bridge.close)
         self.assertTrue(bridge.ready(bridge._nonce))
         return bridge
+
+    def test_link_actions_use_only_the_verified_broker_and_exact_negotiated_subset(self):
+        caps = self.enable_links(["selectObject"])
+        self.assertEqual(caps, dict(CAPS, links=["selectObject"]))
+        caps["links"].append("revealFile")
+        with self.assertRaises(RuntimeError):
+            self.send("revealFile", **FILE)
+        for changes in ({"frameId": OTHER}, {"port": 45679}, {"webSha256": "c" * 64}):
+            with self.assertRaises(RuntimeError):
+                self.send("selectObject", **NODE, **changes)
+        self.listeners.reset_mock()
+        self.assertEqual(self.send("selectObject", **NODE), SELECTED)
+        self.assertEqual(self.listeners.call_count, 2)
+        self.assertEqual(self.calls[-1], ("workbenchInput", wire("selectObject", **NODE)))
+        self.responses["capabilities"] = dict(CAPS, links=["revealFile"])
+        self.send("capabilities", frameId=OTHER)
+        with self.assertRaises(RuntimeError):
+            self.send("selectObject", frameId=OTHER, **NODE)
+        with self.assertRaises(RuntimeError):
+            self.send("revealFile", **FILE)
+        self.assertEqual(self.send("revealFile", frameId=OTHER, **FILE), REVEALED)
+        self.assertEqual(
+            self.posted(), ["capabilities", "selectObject", "capabilities", "revealFile"]
+        )
+
+    def test_old_web_or_absent_capabilities_cannot_invoke_links(self):
+        self.responses["capabilities"] = dict(CAPS, links=LINKS)
+        with patch.object(bundle, "PIN", bundle.Release("0.1.9", PIN.sha256)):
+            self.connect()
+            bridge = self.bridge()
+            for action, data in (("revealFile", FILE), ("selectObject", NODE)):
+                self.assertIsNone(bridge.submit(intent(action, **data), bridge._nonce))
+                with self.assertRaises(RuntimeError):
+                    self.send(action, **data)
+            self.assertEqual(self.send("pickFolder"), {"directory": "C:/picked"})
+        self.responses["capabilities"] = CAPS
+        with patch.object(bundle, "PIN", LINK_PIN):
+            self.connect()
+            with self.assertRaises(RuntimeError):
+                self.send("revealFile", **FILE)
+        self.assertEqual(self.posted(), ["capabilities", "pickFolder", "capabilities"])
+
+    def test_link_renegotiation_never_inherits_previous_permissions(self):
+        self.enable_links()
+        self.responses["capabilities"] = dict(CAPS, links=["revealFile", "revealFile"])
+        with self.assertRaises(RuntimeError):
+            self.send("capabilities")
+        with self.assertRaises(RuntimeError):
+            self.send("revealFile", **FILE)
+        self.responses["capabilities"] = CAPS
+        self.assertEqual(self.send("capabilities"), CAPS)
+        with self.assertRaises(RuntimeError):
+            self.send("selectObject", **NODE)
+        self.assertEqual(self.posted(), ["capabilities"] * 3)
+
+    def test_maya_selection_is_never_enabled_on_another_host(self):
+        self.host = desktop.DesktopSession(INSTANCE, "houdini")
+        self.snapshot["workbench"]["dccType"] = "houdini"
+        self.assertEqual(self.enable_links(), dict(CAPS, links=["revealFile"]))
+        with self.assertRaises(RuntimeError):
+            self.send("selectObject", **NODE)
+        self.assertEqual(self.send("revealFile", **FILE), REVEALED)
+
+    def test_link_actions_cannot_interrupt_active_or_finishing_dictation(self):
+        self.enable_links()
+        self.send("start")
+        self.responses["finish"] = voice("finishing")
+        for state in ("listening", "finishing"):
+            if state == "finishing":
+                self.send("finish")
+            for action, data in (("revealFile", FILE), ("selectObject", NODE)):
+                with self.assertRaises(RuntimeError):
+                    self.send(action, **data)
+        self.send("cancel")
+        self.assertEqual(self.send("selectObject", **NODE), SELECTED)
+        self.assertEqual(
+            self.posted(), ["capabilities", "start", "finish", "cancel", "selectObject"]
+        )
+
+    def test_link_requires_exact_broker_readback_and_never_retries(self):
+        self.enable_links()
+        for action, data, result in (
+            ("revealFile", FILE, OSError("private")),
+            ("revealFile", FILE, dict(REVEALED, revealed=False)),
+            ("selectObject", NODE, dict(SELECTED, selected="other")),
+            ("selectObject", NODE, dict(SELECTED, pid=12)),
+        ):
+            self.responses[action] = result
+            before = len(self.calls)
+            with self.assertRaisesRegex(RuntimeError, "^Workbench input failed$"):
+                self.send(action, **data)
+            self.assertEqual(self.calls[before:], [("workbenchInput", wire(action, **data))])
+        self.responses["selectObject"] = SELECTED
+        self.after_post = lambda _: setattr(self.owner, "return_value", (789, "local", "b"))
+        with self.assertRaises(RuntimeError):
+            self.send("selectObject", **NODE)
+        self.assertIsNone(self.host.workbench_input_generation())
+
+    def test_link_admission_requires_current_frame_and_cannot_overlap_dictation(self):
+        bridge = self.bridge()
+        nonce = bridge._nonce
+        link = intent("selectObject", **NODE)
+        self.connect()
+        self.assertIsNone(bridge.submit(link, nonce))
+        self.enable_links(["selectObject"])
+        self.assertIsNone(bridge.submit(intent("revealFile", **FILE), nonce))
+        self.assertIsNone(bridge.submit(intent("selectObject", frameId=OTHER, **NODE), nonce))
+        self.assertIsNone(bridge.submit(link, "wrong nonce"))
+        for key in ("isTrusted", "pid", "instanceId", "command", "token", "url", "grant"):
+            self.assertIsNone(bridge.submit(intent("selectObject", **NODE, **{key: "x"}), nonce))
+        release = threading.Event()
+        self.addCleanup(release.set)
+        bridge._worker.submit(release.wait, 3)
+        ticket = bridge.submit(link, nonce)
+        self.assertIsNotNone(ticket)
+        self.assertIsNone(bridge.submit(link, nonce))
+        self.assertIsNone(bridge.submit(intent("start"), nonce))
+        link["request"]["object"] = "other"
+        release.set()
+        bridge._requests[ticket].result(timeout=3)
+        self.assertEqual(bridge.collect(ticket, nonce), {"status": "ok", "value": SELECTED})
+        self.assertEqual(bridge.collect(ticket, nonce), {"status": "failed"})
+        self.assertEqual(self.calls[-1], ("workbenchInput", wire("selectObject", **NODE)))
+        release.clear()
+        bridge._worker.submit(release.wait, 3)
+        start = bridge.submit(intent("start"), nonce)
+        self.assertIsNone(bridge.submit(link, nonce))
+        release.set()
+        bridge._requests[start].result(timeout=3)
+        self.assertIsNone(bridge.submit(link, nonce))
+        self.assertEqual(self.posted(), ["capabilities", "capabilities", "selectObject", "start"])
+
+    def test_expired_queued_link_is_never_started_or_replayed(self):
+        self.enable_links()
+        bridge = self.bridge()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        bridge._worker.submit(release.wait, 3)
+        with patch("dcc_assistant_host.web_bridge.monotonic", return_value=1.0) as clock:
+            ticket = bridge.submit(intent("revealFile", **FILE), bridge._nonce)
+            self.assertIsNotNone(ticket)
+            clock.return_value = 66.0
+            release.set()
+            self.assertIsInstance(bridge._requests[ticket].exception(timeout=3), RuntimeError)
+            self.assertEqual(bridge.collect(ticket, bridge._nonce), {"status": "failed"})
+        self.assertEqual(self.posted(), ["capabilities"])
+
+    def test_link_denial_drops_the_grant_and_never_retries(self):
+        self.enable_links()
+        self.status = 403
+        with self.assertRaises(desktop._DesktopRejected):
+            self.send("selectObject", **NODE)
+        self.assertIsNone(self.host._grant)
+        self.assertIsNone(self.host.workbench_input_generation())
+        with self.assertRaises(RuntimeError):
+            self.send("revealFile", **FILE)
+        self.assertEqual(self.posted(), ["capabilities", "selectObject"])
+
+    def test_links_cannot_survive_a_frame_change_or_late_grant_replacement(self):
+        self.enable_links()
+        bridge = self.bridge()
+        nonce = bridge._nonce
+        link = intent("revealFile", **FILE)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        bridge._worker.submit(release.wait, 3)
+        old = bridge.submit(link, nonce)
+        handshake = bridge.submit(intent("capabilities", frameId=OTHER), nonce)
+        release.set()
+        bridge._requests[handshake].result(timeout=3)
+        self.assertEqual(bridge.collect(old, nonce), {"status": "failed"})
+        self.assertEqual(bridge.collect(handshake, nonce)["status"], "ok")
+        self.assertIsNone(bridge.submit(link, nonce))
+        self.assertEqual(self.posted(), ["capabilities", "capabilities"])
+        ticket = bridge.submit(intent("revealFile", frameId=OTHER, **FILE), nonce)
+        bridge._requests[ticket].result(timeout=3)
+        self.host._grant = "c" * 64
+        self.assertEqual(bridge.collect(ticket, nonce), {"status": "failed"})
+        self.assertEqual(self.posted().count("revealFile"), 1)
+
+    def test_links_never_resume_after_identity_loss_or_document_reset(self):
+        self.enable_links()
+        bridge = self.bridge()
+        nonce = bridge._nonce
+        release = threading.Event()
+        self.addCleanup(release.set)
+        bridge._worker.submit(release.wait, 3)
+        ticket = bridge.submit(intent("selectObject", **NODE), nonce)
+        self.context.instance_id = OTHER
+        self.assertIsNone(bridge.submit(intent("revealFile", **FILE), nonce))
+        self.context.instance_id = INSTANCE
+        release.set()
+        bridge._worker.submit(lambda: None).result(timeout=3)
+        self.assertEqual(bridge.collect(ticket, nonce), {"status": "failed"})
+        self.read()
+        self.send("capabilities")
+        release.clear()
+        bridge._worker.submit(release.wait, 3)
+        ticket = bridge.submit(intent("revealFile", **FILE), nonce)
+        bridge._reset()
+        release.set()
+        bridge._worker.submit(lambda: None).result(timeout=3)
+        self.assertEqual(bridge.collect(ticket, nonce), {"status": "failed"})
+        self.assertEqual(self.posted(), ["capabilities", "capabilities"])
+
+    def test_rejected_same_frame_capabilities_keeps_start_reply_collectable(self):
+        self.enable_links()
+        bridge = self.bridge()
+        nonce = bridge._nonce
+        start = bridge.submit(intent("start"), nonce)
+        self.assertIsNotNone(start)
+        bridge._requests[start].result(timeout=3)
+        rejected = bridge.submit(intent("capabilities"), nonce)
+        self.assertIsNotNone(rejected)
+        self.assertIsInstance(bridge._requests[rejected].exception(timeout=3), RuntimeError)
+        self.assertEqual(bridge.collect(start, nonce)["status"], "ok")
+        self.assertEqual(bridge.collect(rejected, nonce), {"status": "failed"})
+        second_start = bridge.submit(
+            intent("start", recordingId="22222222-2222-4222-8222-222222222222"), nonce
+        )
+        self.assertIsNotNone(second_start)
+        self.assertIsInstance(bridge._requests[second_start].exception(timeout=3), RuntimeError)
+        self.assertEqual(bridge.collect(second_start, nonce), {"status": "failed"})
+        replacement = bridge.submit(intent("capabilities", frameId=OTHER), nonce)
+        self.assertIsNotNone(replacement)
+        bridge._requests[replacement].result(timeout=3)
+        self.assertEqual(bridge.collect(replacement, nonce)["status"], "ok")
 
     def test_only_the_advertised_frame_can_start_pick_and_complete_a_recording(self):
         self.connect()
@@ -647,14 +1062,135 @@ class NativeInputTests(unittest.TestCase):
         self.assertEqual(bridge.collect(pending, bridge._nonce), {"status": "failed"})
         self.assertEqual(self.send("pickFolder"), {"directory": "C:/picked"})
 
-    @unittest.skipUnless(shutil.which("node"), "requires Node for the synthetic transport")
-    def test_reviewed_parent_requires_activation_and_never_retries_a_workbench_action(self):
+    def run_parent(self, harness, cases, checks):
         script = self.bridge().bootstrap_script()
         operations = script[script.index("  const invoke =") : script.index("    const bundle =")]
         operations = operations.rsplit("  try {", 1)[0]
         mount = script[
             script.index("    const unmount =") : script.index("    window.addEventListener")
         ]
+        fixtures = "const cases = " + json.dumps(cases) + ";"
+        subprocess.run(
+            [shutil.which("node"), "-"],
+            input=(harness + operations + mount + fixtures + checks).encode("utf-8"),
+            timeout=15,
+            check=True,
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node for the synthetic transport")
+    def test_parent_links_require_activation_and_the_exact_negotiated_iframe(self):
+        self.use(patch.object(bundle, "PIN", LINK_PIN))
+        harness = r"""
+const assert = require("node:assert/strict");
+(async () => {
+  const entry = 'fixture', nonce = 'challenge';
+  const window = {location:{href:entry}};
+  window.top = window;
+  const navigator = {userActivation:{isActive:true}};
+  const frame = {src:'http://127.0.0.1:45678/', tagName:'IFRAME', contentWindow:{},
+                 isConnected:true, hasAttribute:()=>false};
+  const other = {...frame, contentWindow:{}};
+  const document = {activeElement:frame, visibilityState:'visible', hasFocus:()=>true};
+  let frames = [frame], accept = true, pause = false, resume, transport, current;
+  const root = {querySelectorAll:selector=>selector === 'iframe' ? frames : []};
+  const sleep = () => assert.fail('unexpected retry');
+  const submitted = [];
+  const mountHostAssistant = (_root, _id, methods) => { transport = methods; };
+  const api = {call:async (name, args) => {
+    assert.equal(args.nonce, nonce);
+    if (name === 'assistant.submit') {
+      current = args.intent.request;
+      submitted.push(args.intent);
+      return accept ? 'ticket' : null;
+    }
+    assert.equal(name, 'assistant.collect');
+    if (pause) await new Promise(resolve=>{resume=resolve;});
+    return {status:'ok', value:cases.receipts[current.action]};
+  }};
+"""
+        checks = r"""
+  const send = transport.workbenchInput;
+  for (const request of [cases.revealFile, cases.selectObject]) {
+    await assert.rejects(send(request));
+    assert.throws(()=>transport.dispatch({type:'workbenchInput', request}));
+    assert.throws(()=>transport.dispatch({
+      type:'read', toJSON:()=>({type:'workbenchInput',request})
+    }));
+    assert.throws(()=>transport.dispatch({type:{toJSON:()=>'workbenchInput'}, request}));
+  }
+  assert.equal(submitted.length,0);
+  await send(cases.capabilities);
+  submitted.length=0;
+  for (const request of [cases.revealFile, cases.selectObject]) {
+    for (const extra of [{pid:42}, {isTrusted:true}, {token:'x'}, {frameId:'other'},
+                         {command:'open'}, {webSha256:'other'}, {toJSON:()=>request}])
+      await assert.rejects(send({...request, ...extra}));
+    for (const [obj,key,bad] of [
+      [window,'top',{}], [document,'visibilityState','hidden'], [document,'hasFocus',()=>false],
+      [document,'activeElement',other], [navigator.userActivation,'isActive',false],
+      [frame,'isConnected',false], [frame,'hasAttribute',()=>true], [frame,'contentWindow',null],
+      [frame,'contentWindow',{}], [frame,'src','http://127.0.0.1:45678/another-page'],
+      [frame,'src','http://127.0.0.1:45679/'], [frame,'src','http://user@127.0.0.1:45678/']
+    ]) {
+      const original=obj[key]; obj[key]=bad;
+      await assert.rejects(send(request));
+      obj[key]=original;
+    }
+    frames=[frame,other];
+    await assert.rejects(send(request));
+    frames=[other]; document.activeElement=other;
+    await assert.rejects(send(request));
+    frames=[frame]; document.activeElement=frame;
+    assert.equal(submitted.length,0);
+    pause=true;
+    const first=send(request);
+    await Promise.resolve();
+    await assert.rejects(send(request));
+    await assert.rejects(send(cases.start));
+    resume(); pause=false;
+    assert.deepEqual(await first,cases.receipts[request.action]);
+    assert.deepEqual(submitted.splice(0),[{type:'workbenchInput',request}]);
+    accept=false;
+    await assert.rejects(send(request));
+    assert.deepEqual(submitted.splice(0),[{type:'workbenchInput',request}]);
+    accept=true;
+    const receipt=cases.receipts[request.action];
+    for (const bad of [null, {...receipt, extra:true}, {...receipt, action:'wrong'},
+                       request.action === 'revealFile' ? {...receipt, revealed:1}
+                                                       : {...receipt, selected:'mismatch'}]) {
+      cases.receipts[request.action]=bad;
+      await assert.rejects(send(request));
+      assert.deepEqual(submitted.splice(0),[{type:'workbenchInput',request}]);
+    }
+    cases.receipts[request.action]=receipt;
+  }
+  cases.receipts.capabilities.links=['revealFile'];
+  const caps=await send(cases.capabilities);
+  caps.links.push('selectObject');
+  await assert.rejects(send(cases.selectObject));
+  pause=true;
+  const late=send(cases.revealFile);
+  await Promise.resolve();
+  frames=[other];
+  resume();
+  await assert.rejects(late);
+})().catch(error=>{console.error(error); process.exitCode=1;});
+"""
+        cases = {
+            "capabilities": wire("capabilities"),
+            "start": wire("start"),
+            "revealFile": wire("revealFile", **FILE),
+            "selectObject": wire("selectObject", **NODE),
+            "receipts": {
+                "capabilities": dict(CAPS, links=LINKS),
+                "revealFile": REVEALED,
+                "selectObject": SELECTED,
+            },
+        }
+        self.run_parent(harness, cases, checks)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node for the synthetic transport")
+    def test_reviewed_parent_requires_activation_and_never_retries_a_workbench_action(self):
         harness = r"""
 const assert = require("node:assert/strict");
 (async () => {
@@ -679,6 +1215,9 @@ const assert = require("node:assert/strict");
   }};
 """
         checks = r"""
+  await assert.rejects(transport.workbenchInput({
+    ...cases.capabilities,action:'revealFile',path:'C:/test.ma'
+  }));
   for (const action of ['pickFolder','start']) {
     const input = cases[action];
     assert.throws(() => transport.dispatch({type:'workbenchInput', request:input}));
@@ -706,10 +1245,4 @@ const assert = require("node:assert/strict");
   }
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
-        cases = "const cases = " + json.dumps({action: wire(action) for action in ACTIONS}) + ";"
-        subprocess.run(
-            [shutil.which("node"), "-"],
-            input=(harness + operations + mount + cases + checks).encode("utf-8"),
-            timeout=15,
-            check=True,
-        )
+        self.run_parent(harness, {action: wire(action) for action in ACTIONS}, checks)

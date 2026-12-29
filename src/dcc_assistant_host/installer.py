@@ -501,7 +501,7 @@ def _check_linked(meta, files):
         "Linked packages require Desktop and a pinned web release",
     )
     _require(set(files) == _linked_files(meta["hosts"], files), "Invalid linked package contents")
-    if meta["web"].get("version") in ("0.1.8", "0.1.9"):
+    if meta["web"].get("version") in ("0.1.8", "0.1.9", "0.1.10"):
         _require(SDK + "workbench_input.py" in files, "Missing workbench input module")
     _require(files["installer.py"] == files[SDK + "installer.py"], "Inconsistent installer copies")
     digest = _digest(meta["web"].get("sha256"))
