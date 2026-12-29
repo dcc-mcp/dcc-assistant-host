@@ -101,7 +101,7 @@ Build the **0.1.1 handoff candidate** for all five hosts in one command. The loc
 Use `--web-version 0.1.0` to request the original SDK baseline explicitly.
 
 ```powershell
-& $python -I -B tools/build_workspace.py --fetch --web-version 0.1.0 --output dcc-buddy-011.zip
+& $python -I -B tools/build_workspace.py --fetch --web-version 0.1.0 --output dcc-buddy-010.zip
 ```
 
 With `--fetch`, the builder fetches missing public commits through Git. For older locks without a CI run and no supplied archive, it verifies the front-end package version, runs `npm ci` from the committed lockfile with lifecycle scripts disabled, runs the Node unit tests and rebuilds the static ZIP. It checks the ZIP digest before building the wheels. This path does not launch a browser or require a prebuilt web ZIP.
@@ -114,7 +114,7 @@ Prepare the Python build environment above, the verified ZIP and local clones co
 
 ```powershell
 & $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.1 --archive "$release\dcc-assistant-web-0.1.1.zip" --output offline-011.zip
-& $python -I -B tools/build_workspace.py --source-root $clones --archive "$release\dcc-assistant-web-0.1.0.zip" --output offline-011.zip
+& $python -I -B tools/build_workspace.py --source-root $clones --archive "$release\dcc-assistant-web-0.1.0.zip" --output offline-010.zip
 ```
 
 With `--archive` alone the exact filename selects the locked version. An explicit `--web-version` must agree with that filename. The optional `--web-sha256` on the workspace command requires `--archive` and can only confirm the locked digest. An unknown version, conflicting digest or changed ZIP stops the build. No sidecar checksum file is read.
