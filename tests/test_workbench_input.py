@@ -680,6 +680,29 @@ class NativeInputTests(unittest.TestCase):
         self.assertEqual(bridge.collect(ticket, nonce), {"status": "failed"})
         self.assertEqual(self.posted(), ["capabilities", "capabilities"])
 
+    def test_rejected_same_frame_capabilities_keeps_start_reply_collectable(self):
+        self.enable_links()
+        bridge = self.bridge()
+        nonce = bridge._nonce
+        start = bridge.submit(intent("start"), nonce)
+        self.assertIsNotNone(start)
+        bridge._requests[start].result(timeout=3)
+        rejected = bridge.submit(intent("capabilities"), nonce)
+        self.assertIsNotNone(rejected)
+        self.assertIsInstance(bridge._requests[rejected].exception(timeout=3), RuntimeError)
+        self.assertEqual(bridge.collect(start, nonce)["status"], "ok")
+        self.assertEqual(bridge.collect(rejected, nonce), {"status": "failed"})
+        second_start = bridge.submit(
+            intent("start", recordingId="22222222-2222-4222-8222-222222222222"), nonce
+        )
+        self.assertIsNotNone(second_start)
+        self.assertIsInstance(bridge._requests[second_start].exception(timeout=3), RuntimeError)
+        self.assertEqual(bridge.collect(second_start, nonce), {"status": "failed"})
+        replacement = bridge.submit(intent("capabilities", frameId=OTHER), nonce)
+        self.assertIsNotNone(replacement)
+        bridge._requests[replacement].result(timeout=3)
+        self.assertEqual(bridge.collect(replacement, nonce)["status"], "ok")
+
     def test_only_the_advertised_frame_can_start_pick_and_complete_a_recording(self):
         self.connect()
         self.assertEqual(self.send("pickFolder"), {"directory": "C:/picked"})

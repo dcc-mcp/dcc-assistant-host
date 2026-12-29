@@ -323,6 +323,7 @@ class WebBridge:
         self._requests = {}
         self._leases = {}
         self._input_document = None
+        self._input_frame = None
         self._lock = threading.Lock()
         self._closed = False
         self._ready = False
@@ -388,6 +389,7 @@ class WebBridge:
     def _retire_workbench(self):
         if self._input_document is not None:
             self._input_document = None
+            self._input_frame = None
             if not self._closed:
                 self._worker.submit(self._transport.stop_workbench_input)
 
@@ -414,10 +416,19 @@ class WebBridge:
             ):
                 raise RuntimeError("Workbench input expired")
         result = self._transport.call(intent)
+        receipt = self._input_protocol.receipt(intent["request"], result)
+        if intent["request"]["action"] == "capabilities" and self._input_protocol.supported_links(
+            self._host_surface
+        ):
+            with self._lock:
+                if self._input_document is document:
+                    document = object()
+                    self._input_document = document
+                    self._input_frame = intent["request"]["frameId"]
         return _WorkbenchReceipt(
             document,
             self._transport.workbench_input_generation(receipt=True),
-            self._input_protocol.receipt(intent["request"], result),
+            receipt,
         )
 
     def replace_document(self, view, url):
@@ -607,11 +618,22 @@ class WebBridge:
                 if generation is None:
                     return None
                 # Retire queued links as soon as a replacement frame handshakes.
+                frame_id = intent["request"]["frameId"]
+                pending_same_frame_start = (
+                    input_action == "capabilities"
+                    and frame_id == self._input_frame
+                    and any(lease.input_action == "start" for lease in self._leases.values())
+                )
                 if self._input_document is None or (
                     input_action == "capabilities"
                     and self._input_protocol.supported_links(self._host_surface)
+                    and not pending_same_frame_start
                 ):
                     self._input_document = object()
+                    if input_action in ("capabilities", "start"):
+                        self._input_frame = frame_id
+                elif input_action == "start":
+                    self._input_frame = frame_id
                 request = self._worker.submit(
                     self._call_workbench, ticket, intent, self._input_document, generation
                 )
