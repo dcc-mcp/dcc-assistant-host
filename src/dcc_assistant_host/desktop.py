@@ -1554,7 +1554,12 @@ class DesktopSession:
             raise
         except (OSError, RuntimeError, ValueError, http.client.HTTPException):
             # An uncertain start may already be recording. Never replay the action.
-            if binding.recording is not None and self._input_binding is binding:
+            # Keep an unconfirmed cancel target so a later cancel or close can retry it.
+            if (
+                action != "cancel"
+                and binding.recording is not None
+                and self._input_binding is binding
+            ):
                 self.stop_workbench_input()
             raise RuntimeError("Workbench input failed") from None
         binding.complete(request, result)

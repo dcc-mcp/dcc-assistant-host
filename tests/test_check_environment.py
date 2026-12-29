@@ -219,3 +219,41 @@ class EnvironmentTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "RECORD"):
             check.av.installed_tag(read)
+
+    def test_earlier_module_file_shadows_later_package_without_importing(self):
+        self.install()
+        shadow = self.folder / "shadow"
+        shadow.mkdir()
+        (shadow / "auroraview.py").write_text("raise RuntimeError('must not import')")
+        later = self.folder / "later"
+        adapter = later / "auroraview/adapter"
+        adapter.mkdir(parents=True)
+        (adapter.parent / "__init__.py").write_text("raise RuntimeError('must not import')")
+        (adapter / "__init__.py").write_text(
+            "from .packages import register_host_package\nfrom .hosts import QtHostAdapterMixin"
+        )
+        with patch.object(check.av, "installed_tag", return_value=check.av.ABI3):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = check.main(
+                    [
+                        "--kit",
+                        str(self.kit),
+                        "--host",
+                        "maya",
+                        "--manifest-sha256",
+                        self.pin,
+                        "--module-root",
+                        str(shadow),
+                        "--module-root",
+                        str(later),
+                        "--target-python",
+                        "3.11",
+                        "--require-auroraview",
+                        "0.5.24",
+                    ]
+                )
+        self.assertEqual(status, 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["checks"]["auroraViewCompatibility"], "shadowed")
+        self.assertEqual(report["checks"]["auroraViewExtension"], "missing")

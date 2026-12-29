@@ -175,8 +175,6 @@ class Binding:
         if action == "start":
             # An unreadable reply can still mean the broker started recording.
             self.recording = request["recordingId"]
-        elif action == "cancel":
-            self.recording = None
         return None
 
     def complete(self, request, result):

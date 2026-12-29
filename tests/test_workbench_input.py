@@ -473,6 +473,29 @@ class NativeInputTests(unittest.TestCase):
         self.assertEqual(self.calls[-2:], [("workbenchInput", wire("cancel")), ("revoke", {})])
         self.assertIsNone(self.host.workbench_input_generation())
 
+    def test_failed_cancel_preserves_target_for_later_cancel_or_close(self):
+        self.connect()
+        self.send("start")
+        self.responses["cancel"] = OSError("transient")
+        with self.assertRaisesRegex(RuntimeError, "^Workbench input failed$"):
+            self.send("cancel")
+        self.assertEqual(self.posted(), ["capabilities", "start", "cancel"])
+        self.assertIsNotNone(self.host.workbench_input_generation())
+        self.responses["cancel"] = voice("cancelled")
+        self.assertEqual(self.send("cancel"), voice("cancelled"))
+        self.assertEqual(self.posted(), ["capabilities", "start", "cancel", "cancel"])
+        self.host.close()
+        self.assertEqual(self.posted(), ["capabilities", "start", "cancel", "cancel"])
+
+        self.host = desktop.DesktopSession(INSTANCE, "maya")
+        self.connect()
+        self.send("start")
+        self.responses["cancel"] = OSError("transient")
+        with self.assertRaisesRegex(RuntimeError, "^Workbench input failed$"):
+            self.send("cancel")
+        self.host.close()
+        self.assertEqual(self.calls[-2:], [("workbenchInput", wire("cancel")), ("revoke", {})])
+
     def test_ambiguous_start_is_never_retried_and_is_cancelled_once(self):
         for response in (OSError("private"), voice(recordingId=OTHER), voice(text=GRANT)):
             with self.subTest(response=type(response)):

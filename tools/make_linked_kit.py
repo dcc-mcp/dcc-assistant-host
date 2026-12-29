@@ -61,7 +61,7 @@ def _payload(package, hosts):
         raise ValueError("Select available Qt hosts only (maya, houdini, 3dsmax)")
 
     # Preserve the source's actual adapter and transport code. Only update the
-    # linked loader, installer and standalone warm-up entry from this checkout.
+    # linked loader, launch helper, installer and standalone warm-up entry from this checkout.
     runtime = ROOT / "src/dcc_assistant_host"
     setup = build_kit.read(runtime / "installer.py")
     files = {
@@ -71,6 +71,7 @@ def _payload(package, hosts):
             build_kit.read(runtime / "bundle.py"), release, assets
         ),
         SDK + "desktop_ui.py": build_kit.read(runtime / "desktop_ui.py"),
+        SDK + "launch_protocol.py": build_kit.read(runtime / "launch_protocol.py"),
         installer.PREWARM: build_kit.read(ROOT / "tools/prewarm_desktop_ui.py"),
         installer.LINKED_MARKER: (release.sha256 + "\n").encode("ascii"),
     }

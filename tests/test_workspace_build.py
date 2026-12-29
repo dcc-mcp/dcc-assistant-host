@@ -79,6 +79,11 @@ class WorkspaceBuildTests(unittest.TestCase):
             self.assertEqual(builder._identity(record)[0], locks["packages"][name]["repo"])
             self.assertTrue(record["version"])
         self.assertEqual(packages["auroraview-3dsmax"]["version"], "0.1.2")
+        for version, variant in locks["web_variants"].items():
+            web_record = variant["web"]
+            if "review_run" in web_record or "ci_run" in web_record:
+                with self.subTest(version=version):
+                    builder._ci_source(web_record)
         baseline = Path(builder.build_kit.bundle.PIN.filename)
         self.assertEqual(builder._locked_inputs(locks, baseline, None, None)[1].version, "0.1.0")
 

@@ -59,8 +59,21 @@ def _desktop_descriptor():
     return "available" if match and int(match[1]) <= 65535 else "invalid"
 
 
+def _find_import(roots, name):
+    """Return the first package dir or shadowing .py file Python would resolve."""
+    for root in roots:
+        package = root / name
+        if (package / "__init__.py").is_file():
+            return package
+        module_file = root / (name + ".py")
+        if module_file.is_file():
+            return module_file
+    return None
+
+
 def _module(roots, name):
-    return next((root / name for root in roots if (root / name / "__init__.py").is_file()), None)
+    found = _find_import(roots, name)
+    return found if found is not None and found.is_dir() else None
 
 
 def _extension(roots, name):
@@ -85,9 +98,11 @@ def _extension(roots, name):
 
 def _auroraview(roots, host, target_python):
     """Inspect only the first package Python would resolve, without importing it."""
-    folder = _module(roots, "auroraview")
+    folder = _find_import(roots, "auroraview")
     if not folder:
         return {"auroraViewCompatibility": "missing"}
+    if folder.is_file():
+        return {"auroraViewCompatibility": "shadowed"}
 
     def read(name, limit):
         path = folder.parent / name

@@ -339,6 +339,27 @@ print(entry)
         self.assertEqual(Path(self._python("-c", code, target / "python")), entry)
         self.assertEqual(self._cli("doctor")["current"], self.pin)
 
+    def test_earlier_full_kit_without_launch_protocol_supplies_it_from_checkout(self):
+        legacy = self.full / (SDK + "launch_protocol.py")
+        legacy.unlink()
+        manifest = self.full / installer.MANIFEST
+        meta = json.loads(manifest.read_bytes())
+        meta["files"].pop(SDK + "launch_protocol.py")
+        manifest.write_bytes(json.dumps(meta).encode("utf-8"))
+        self.full_pin = digest(manifest.read_bytes())
+        self._derive()
+        package = installer.Package(self.source, self.pin)
+        package.verify()
+        expected = (ROOT / "src/dcc_assistant_host/launch_protocol.py").read_bytes()
+        self.assertEqual((self.source / (SDK + "launch_protocol.py")).read_bytes(), expected)
+        self.assertEqual(self._install()["desktop_ui"], "pending")
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from dcc_assistant_host import desktop_ui, launch_protocol; "
+            "print(launch_protocol.launch_url())"
+        )
+        self.assertEqual(self._python("-c", code, self.current / "python"), "dcc-buddy://launch")
+
     @unittest.skipUnless(
         os.environ.get("DCC_BUDDY_TEST_FULL_KIT")
         and os.environ.get("DCC_BUDDY_TEST_FULL_MANIFEST"),
