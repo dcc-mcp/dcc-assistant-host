@@ -30,7 +30,10 @@ def _uuid4(value):
 
 def supported_links(host):
     """Bound the broker's offer by the installed reviewed web version and host."""
-    if getattr(bundle.PIN, "version", None) != "0.1.10" or host not in SUPPORTED_HOSTS:
+    if (
+        getattr(bundle.PIN, "version", None) not in ("0.1.10", "0.1.11")
+        or host not in SUPPORTED_HOSTS
+    ):
         return ()
     return LINK_ACTIONS if host == "maya" else ("revealFile",)
 

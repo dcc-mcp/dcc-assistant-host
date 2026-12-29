@@ -58,6 +58,13 @@ LINKS = bundle.Release("0.1.10", "c417708a7f2c1d30cb59cce274f2eb8d07c454e9d4ba8a
 LINKS_SIZE = 19_909_098
 LINKS_MEMBERS = 112
 LINKS_EXPANDED = 21_847_436
+# Reviewed transfer build from dcc-assistant pull request 33, workflow 52616934169.
+CURRENT = bundle.Release(
+    "0.1.11", "4ba4a5cc1c541926db4e7aa1d2cbd92a4133796758f3921d9fc2af4d03cb88e0"
+)
+CURRENT_SIZE = 19_909_893
+CURRENT_MEMBERS = 112
+CURRENT_EXPANDED = 21_849_197
 _DEVICE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
 
 
@@ -131,6 +138,7 @@ def reviewed_archives():
         (WORKBENCH, WORKBENCH_SIZE, WORKBENCH_MEMBERS, WORKBENCH_EXPANDED),
         (RECONNECT, RECONNECT_SIZE, RECONNECT_MEMBERS, RECONNECT_EXPANDED),
         (LINKS, LINKS_SIZE, LINKS_MEMBERS, LINKS_EXPANDED),
+        (CURRENT, CURRENT_SIZE, CURRENT_MEMBERS, CURRENT_EXPANDED),
     )
 
 

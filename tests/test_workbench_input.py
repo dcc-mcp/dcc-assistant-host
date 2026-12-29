@@ -500,6 +500,17 @@ class NativeInputTests(unittest.TestCase):
             self.posted(), ["capabilities", "selectObject", "capabilities", "revealFile"]
         )
 
+    def test_new_web_preserves_the_existing_exact_host_link_allowlist(self):
+        for version in ("0.1.10", "0.1.11"):
+            with self.subTest(version=version), patch.object(
+                bundle, "PIN", bundle.Release(version, PIN.sha256)
+            ):
+                self.assertEqual(workbench_input.supported_links("maya"), tuple(LINKS))
+                self.assertEqual(workbench_input.supported_links("houdini"), ("revealFile",))
+                self.assertEqual(workbench_input.supported_links("unknown"), ())
+        with patch.object(bundle, "PIN", bundle.Release("0.1.12", PIN.sha256)):
+            self.assertEqual(workbench_input.supported_links("maya"), ())
+
     def test_old_web_or_absent_capabilities_cannot_invoke_links(self):
         self.responses["capabilities"] = dict(CAPS, links=LINKS)
         with patch.object(bundle, "PIN", bundle.Release("0.1.9", PIN.sha256)):
