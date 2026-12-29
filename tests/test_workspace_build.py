@@ -73,10 +73,51 @@ class WorkspaceBuildTests(unittest.TestCase):
         self.assertEqual(release, builder.build_kit.motion_archive.LINKED)
         self.assertEqual(web["ci_run"], "51216754418")
         self.assertEqual(web["revision"], "a2e8340c957df5700e5bf29a17ae6cdba9dd6208")
+        self.assertEqual(set(packages), set(locks["web_variants"]["0.1.6"]["packages"]))
         for name, record in packages.items():
             self.assertEqual(builder._identity(record)[0], locks["packages"][name]["repo"])
+            self.assertTrue(record["version"])
+        self.assertEqual(packages["auroraview-3dsmax"]["version"], "0.1.2")
         baseline = Path(builder.build_kit.bundle.PIN.filename)
         self.assertEqual(builder._locked_inputs(locks, baseline, None, None)[1].version, "0.1.0")
+
+    def test_prior_authorized_releases_remain_selectable(self):
+        locks = json.loads(builder.LOCK.read_bytes())
+        motion = builder.build_kit.motion_archive
+        for release in (
+            builder.build_kit.bundle.PIN,
+            motion.STREAM,
+            motion.WORKSPACE,
+            motion.UNIFIED,
+        ):
+            with self.subTest(version=release.version):
+                web, selected, _ = builder._locked_inputs(
+                    locks, Path(release.filename), release.version, release.sha256
+                )
+                self.assertEqual(selected, release)
+                self.assertEqual(web["sha256"], release.sha256)
+        with self.assertRaisesRegex(ValueError, "locked web SHA-256"):
+            builder._locked_inputs(
+                locks,
+                Path(motion.LINKED.filename),
+                "0.1.6",
+                "95dbde75099682510d2cd11c6620d0e7527b91401cb42843efcd708fbd710f6a",
+            )
+
+    def test_locked_adapter_version_is_checked_after_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = "auroraview-3dsmax"
+            folder = root / "wheels" / name
+            folder.mkdir(parents=True)
+            path = folder / "adapter.whl"
+            path.write_bytes(b"mock")
+            with patch.object(builder, "_run"), patch.object(
+                builder.build_kit, "_wheel", return_value=(name, "0.1.3", {})
+            ):
+                with self.assertRaisesRegex(ValueError, "Locked auroraview-3dsmax version"):
+                    builder._wheel(root, root, name, "0.1.2")
+                self.assertEqual(builder._wheel(root, root, name, "0.1.3"), path)
 
     def test_download_requires_a_matching_successful_main_push_and_locked_bytes(self):
         web, release, _ = builder._locked_inputs(

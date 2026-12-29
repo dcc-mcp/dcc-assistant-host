@@ -1,6 +1,7 @@
 """Reproduce a DCC Buddy preview from immutable source revisions in a fresh directory."""
 
 import argparse
+import io
 import json
 import os
 import re
@@ -130,7 +131,7 @@ def _source(record, scratch, roots, fetch):
     return path
 
 
-def _wheel(source, scratch, name):
+def _wheel(source, scratch, name, version=None):
     destination = scratch / "wheels" / name
     _run(
         [
@@ -147,8 +148,11 @@ def _wheel(source, scratch, name):
         ]
     )
     (wheel,) = destination.glob("*.whl")
-    if build_kit._wheel(build_kit.read(wheel, build_kit.MAX_WHEEL))[0] != name:
+    dist, actual, _ = build_kit._wheel(build_kit.read(wheel, build_kit.MAX_WHEEL))
+    if dist != name:
         raise ValueError("Build produced a different distribution")
+    if version is not None and version != actual:
+        raise ValueError(f"Locked {name} version {version} differs from built wheel {actual}")
     return wheel
 
 
@@ -297,6 +301,54 @@ def selections(hosts, external_adapters):
             yield adapter
 
 
+def _verify_desktop_source(source, native, web, release, archive_bytes):
+    """Check the selected ZIP against committed Desktop inputs, ignoring checkout edits."""
+    repo, desktop = _identity(native["desktop"])
+    cue_repo, cue = _identity(native["cuemesh"])
+    if repo != "dcc-mcp/dcc-mcp-desktop" or cue_repo != "dcc-mcp/cuemesh":
+        raise ValueError("Unexpected Desktop or CueMesh repository")
+
+    def committed(path):
+        return _run(["git", "cat-file", "blob", desktop + ":" + path], cwd=source, capture=True)
+
+    record = json.loads(committed("docs/assistant-build-pin.json"))
+    expected = {
+        "schema": "dcc-mcp/assistant-build-pin/v1",
+        "upstream_repository": web["repo"],
+        "upstream_commit": web["revision"],
+        "upstream_ci_run": web.get("ci_run"),
+        "version": release.version,
+        "archive": release.filename,
+        "sha256": release.sha256,
+    }
+    if not web.get("ci_run") or any(record.get(k) != v for k, v in expected.items()):
+        raise ValueError("Desktop build pin differs from the selected SDK release")
+
+    inventory = json.loads(committed("src-tauri/src/embedded_assistant/preview-current.json"))
+    # The caller has already authenticated these bytes against the SDK release.
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        entries = archive.infolist()
+        assets = {
+            item.filename: build_kit.digest(archive.read(item))
+            for item in entries
+            if item.filename == "host.js" or item.filename.startswith("assets/")
+        }
+    if (
+        inventory.get("sha256") != release.sha256
+        or inventory.get("bytes") != len(archive_bytes)
+        or inventory.get("entries") != len(entries)
+        or inventory.get("assets") != assets
+        or [name for name in assets if name.endswith(".css")] != [inventory.get("css")]
+    ):
+        raise ValueError("Desktop public asset inventory differs from the selected SDK release")
+
+    prefix = 'source = "git+https://github.com/dcc-mcp/cuemesh.git'
+    sources = {s for s in committed("src-tauri/Cargo.lock").splitlines() if s.startswith(prefix)}
+    if sources != {f'{prefix}?rev={cue}#{cue}"'}:
+        raise ValueError("Desktop Cargo.lock differs from the locked CueMesh revision")
+    return {"revision": desktop, "cuemesh_revision": cue, "public_assets": len(assets)}
+
+
 def assemble(
     output,
     source_root=(),
@@ -309,6 +361,7 @@ def assemble(
     fetch=False,
     web_sha256=None,
     web_version=None,
+    desktop_source=None,
 ):
     locks = json.loads(LOCK.read_text(encoding="utf-8"))
     if output.exists() or output.is_symlink():
@@ -329,13 +382,19 @@ def assemble(
                 archive = _web(_source(web, scratch, roots, fetch), release)
         # Fail before fetching hosts or running wheel backends. The kit builder
         # rechecks the exact bytes at staging and pins each unpacked asset.
-        if build_kit.digest(build_kit.read(archive, stage_web.MAX_BYTES)) != release.sha256:
+        archive_bytes = build_kit.read(archive, stage_web.MAX_BYTES)
+        if build_kit.digest(archive_bytes) != release.sha256:
             raise ValueError("Web archive SHA-256 mismatch for " + release.filename)
+        if desktop_source is not None:
+            desktop = _verify_desktop_source(
+                desktop_source, locks["native"], web, release, archive_bytes
+            )
+        del archive_bytes
         wheels = [_wheel(_sdk_source(scratch), scratch, build_kit.SDK)]
         for name in packages:
             source = _source(records[name], scratch, roots, fetch)
-            wheels.append(_wheel(source, scratch, name))
-        return build_kit.build(
+            wheels.append(_wheel(source, scratch, name, records[name].get("version")))
+        report = build_kit.build(
             wheels,
             archive,
             output,
@@ -344,6 +403,9 @@ def assemble(
             service_licenses,
             web_sha256=release.sha256,
         )
+        if desktop_source is not None:
+            report["desktop"] = desktop
+        return report
 
 
 def main():
@@ -358,6 +420,11 @@ def main():
         help="Parent of local clones. Repeat for additional parents.",
     )
     parser.add_argument("--archive", type=Path, help="Existing reviewed web ZIP")
+    parser.add_argument(
+        "--desktop-source",
+        type=Path,
+        help="Verify the locked Desktop Git commit's web pin, public assets and CueMesh dependency",
+    )
     parser.add_argument(
         "--web-version",
         choices=("0.1.0", "0.1.1", "0.1.3", "0.1.4", "0.1.5", "0.1.6"),

@@ -43,9 +43,36 @@ The 0.1.3, 0.1.4 and 0.1.5 locks remain available for earlier integrations.
 & $python -I -B tools/build_workspace.py --source-root $clones --web-version 0.1.6 --archive "$release\dcc-assistant-web-0.1.6.zip" --output offline-016.zip
 ```
 
-The matching [Desktop broker and preview](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/1b97cfad5f6d6c59befa24bb097b01ddffa56685)
-and [Maya adapter](https://github.com/dcc-mcp/dcc-mcp-maya/commit/1f0cf66eed17fe84513fa0bb753c14227f08feb2)
-are pinned as native inputs. Use the [Core 0.5.24 wheel](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.24)
+### Verify a Desktop-linked build
+
+For a release check, pass a local Desktop Git repository containing the
+[locked overlay revision](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/ec6796699ce98a121c0c20948356b16e0194ece6).
+The builder reads Git objects at that commit. The current branch and uncommitted
+edits do not affect verification. No Desktop or editor process is required.
+
+```powershell
+& $python -I -B tools/build_workspace.py --source-root $clones --desktop-source $desktopSource --archive "$release\dcc-assistant-web-0.1.6.zip" --output linked-016.zip
+```
+
+This check compares the [Desktop build pin](https://github.com/dcc-mcp/dcc-mcp-desktop/blob/ec6796699ce98a121c0c20948356b16e0194ece6/docs/assistant-build-pin.json)
+with the SDK source revision, CI run, version, filename and ZIP digest. It also
+checks all 105 public asset hashes, the stylesheet and the embedded CueMesh
+revision from Cargo.lock. Mismatches stop the build before any wheel is built.
+The receipt includes a `desktop` object only after this check passes. The
+service-free kit records these native inputs without bundling the binaries.
+This Desktop revision embeds CueMesh `86bbea17`, which predates the
+[structured scene inventory fix](https://github.com/dcc-mcp/cuemesh/pull/276).
+
+The 0.1.6 package lock checks built wheel names and versions. The
+[Maya SDK integration](https://github.com/dcc-mcp/maya-assistant/pull/4) uses
+its reviewed commit because the default branch still lacks the SDK dependency.
+The 3ds Max assistant requires the
+[0.1.2 adapter](https://github.com/try-auroraview/auroraview-3dsmax/tree/auroraview-3dsmax-v0.1.2).
+Older web selections keep their original package revisions. Omit
+`--desktop-source` when building those earlier selections.
+
+The [Maya adapter](https://github.com/dcc-mcp/dcc-mcp-maya/commit/1f0cf66eed17fe84513fa0bb753c14227f08feb2)
+is pinned separately. Use the [Core 0.5.24 wheel](https://github.com/try-auroraview/auroraview/releases/tag/auroraview-v0.5.24)
 matching the host Python ABI. This kit includes AuroraView Maya 0.1.1,
 Houdini 0.1.1 and 3ds Max 0.1.2. Blender uses its separately pinned beta
 source and needs Python 3.10 or newer. The 4.18 Unreal companion needs a separate native
