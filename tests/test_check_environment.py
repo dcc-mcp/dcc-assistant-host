@@ -138,3 +138,84 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(result["checks"]["auroraViewExtension"], "win_amd64")
         self.assertEqual(result["checks"]["coreExtension"], "invalid")
         self.assertFalse(result["runtimeVerified"])
+
+    def test_legacy_adapter_is_diagnosed_separately_from_qt_and_shadows_later_roots(self):
+        self.install()
+        old = self.folder / "first"
+        later = self.folder / "later"
+        for root in (old, later):
+            adapter = root / "auroraview/adapter"
+            adapter.mkdir(parents=True)
+            (adapter.parent / "__init__.py").write_text("raise RuntimeError('must not import')")
+            (adapter / "__init__.py").write_text(
+                "from .packages import register_host_package\nfrom .hosts import QtHostAdapterMixin"
+            )
+        (old / "auroraview/adapter/__init__.py").write_text(
+            "# register_host_package\n__all__ = ['QtHostAdapterMixin']\n"
+        )
+        for name in ("qtpy", "PySide2"):
+            (old / name).mkdir()
+            (old / name / "__init__.py").write_text("raise RuntimeError('unexpected Qt import')")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            status = check.main(
+                [
+                    "--kit",
+                    str(self.kit),
+                    "--host",
+                    "maya",
+                    "--manifest-sha256",
+                    self.pin,
+                    "--module-root",
+                    str(old),
+                    "--module-root",
+                    str(later),
+                    "--target-python",
+                    "3.7",
+                    "--require-auroraview",
+                    "0.5.24",
+                ]
+            )
+        self.assertEqual(status, 1)
+        report = json.loads(output.getvalue())
+        self.assertFalse(report["runtimeVerified"])
+        values = report["checks"]
+        self.assertEqual(values["qtpy"], "available")
+        self.assertEqual(values["pysideBindings"], ["PySide2"])
+        self.assertEqual(values["auroraViewCompatibility"], "missing_adapter_apis")
+        self.assertEqual(
+            values["auroraViewMissingApis"], ["QtHostAdapterMixin", "register_host_package"]
+        )
+        self.assertNotIn(str(self.folder), output.getvalue())
+        self.assertEqual(
+            check._auroraview([later, old], "maya", "3.7")["auroraViewCompatibility"],
+            "unverified_release",
+        )
+
+    def test_official_abi_check_needs_an_explicit_target(self):
+        folder = self.native / "auroraview/adapter"
+        folder.mkdir(parents=True)
+        (folder.parent / "__init__.py").write_text("raise RuntimeError('no imports')")
+        (folder / "__init__.py").write_text(
+            "from .packages import register_host_package\nfrom .hosts import QtHostAdapterMixin"
+        )
+        for tag, target, expected in (
+            (check.av.CP37, "3.7", "compatible"),
+            (check.av.CP37, "3.8", "wrong_abi"),
+            (check.av.ABI3, "3.7", "wrong_abi"),
+            (check.av.ABI3, "3.11", "compatible"),
+            (check.av.ABI3, None, "target_required"),
+        ):
+            with self.subTest(tag=tag, target=target), patch.object(
+                check.av, "installed_tag", return_value=tag
+            ):
+                result = check._auroraview([self.native], "houdini", target)
+                self.assertEqual(result["auroraViewCompatibility"], expected)
+
+    def test_untrusted_record_is_rejected_before_following_any_paths(self):
+        def read(name, limit):
+            self.assertEqual(name, check.av.RECORD)
+            return b"../../private,sha256=untrusted,1\n"
+
+        with self.assertRaisesRegex(ValueError, "RECORD"):
+            check.av.installed_tag(read)

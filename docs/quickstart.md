@@ -21,7 +21,7 @@ Use the same installer and a fresh trusted manifest for upgrades. Close the pane
 
 ## Match the native runtime
 
-The selected source commits are in `integration-lock.json`. Follow [the Core guide for Maya](core-runtime.md) and [the AuroraView guide for Qt hosts](auroraview-runtime.md) if the deployed wheels predate those APIs. Prepare these dependencies outside the installed kit. See the [source repository](https://github.com/dcc-mcp/dcc-assistant-host) for the build tools.
+The selected source commits are in `integration-lock.json`. Follow [the Core guide for Maya](core-runtime.md) and [the AuroraView guide for Qt hosts](auroraview-runtime.md). The 0.1.6 kit uses the official AuroraView 0.5.24 wheel for the editor's Python ABI. Verify the first AuroraView package on the editor's search path if the panel reports missing QtPy despite an existing Qt binding. Prepare these dependencies outside the installed kit. See the [source repository](https://github.com/dcc-mcp/dcc-assistant-host) for the build tools.
 
 ### Maya with a preloaded Core
 

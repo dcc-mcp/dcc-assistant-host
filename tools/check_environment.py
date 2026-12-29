@@ -21,6 +21,13 @@ _SPEC = importlib.util.spec_from_file_location("_buddy_inspector", str(_SCRIPT))
 installer = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(installer)
 
+# Load only the reviewed sibling, never a verifier from a supplied module root.
+_AV_SPEC = importlib.util.spec_from_file_location(
+    "_buddy_auroraview_release", Path(__file__).with_name("auroraview_release.py")
+)
+av = importlib.util.module_from_spec(_AV_SPEC)
+_AV_SPEC.loader.exec_module(av)
+
 HOSTS = {
     "maya": ("maya_assistant", "plug_ins/maya_ai_assistant_plugin.py"),
     "houdini": ("houdini_assistant", "houdini/python_panels/DccAssistant.pypanel"),
@@ -76,7 +83,42 @@ def _extension(roots, name):
         return "invalid"
 
 
-def diagnose(kit, host, mode, module_roots=(), manifest_sha256=None):
+def _auroraview(roots, host, target_python):
+    """Inspect only the first package Python would resolve, without importing it."""
+    folder = _module(roots, "auroraview")
+    if not folder:
+        return {"auroraViewCompatibility": "missing"}
+
+    def read(name, limit):
+        path = folder.parent / name
+        installer._local_directory(path.parent)
+        return installer._read(path, limit)
+
+    if host in ("maya", "houdini"):
+        try:
+            missing = av.missing_adapter_apis(read("auroraview/adapter/__init__.py", 256 * 1024))
+        except (OSError, ValueError, SyntaxError, RecursionError):
+            return {"auroraViewCompatibility": "unreadable_adapter"}
+        if missing:
+            return {
+                "auroraViewCompatibility": "missing_adapter_apis",
+                "auroraViewMissingApis": missing,
+            }
+    try:
+        tag = av.installed_tag(read)
+    except (OSError, ValueError):
+        return {"auroraViewCompatibility": "unverified_release"}
+    status = "target_required"
+    if target_python is not None:
+        status = "compatible" if av.TARGETS.get(target_python) == tag else "wrong_abi"
+    return {
+        "auroraViewCompatibility": status,
+        "auroraViewVersion": av.VERSION,
+        "auroraViewAbi": tag,
+    }
+
+
+def diagnose(kit, host, mode, module_roots=(), manifest_sha256=None, target_python=None):
     """Expose categories only. A valid descriptor does not imply a live service."""
     kit = Path(kit)
     if kit.name != "current" or host not in HOSTS or mode not in ("desktop", "standalone"):
@@ -105,8 +147,10 @@ def diagnose(kit, host, mode, module_roots=(), manifest_sha256=None):
         checks["unrealDockPlugin"] = "unknown"
     else:
         checks["auroraViewExtension"] = _extension(modules, "auroraview")
+        checks.update(_auroraview(modules, host, target_python))
     if host in ("maya", "houdini", "3dsmax"):
         checks["qtpy"] = "available" if _module(modules, "qtpy") else "unknown"
+        checks["pysideBindings"] = [n for n in ("PySide2", "PySide6") if _module(modules, n)]
     if mode == "desktop":
         # Desktop is a separate process. A linked kit needs no bundled executable.
         del checks["service"]
@@ -134,13 +178,24 @@ def main(argv=None):
         "--module-root", dest="module_roots", type=Path, action="append", default=[]
     )
     parser.add_argument("--manifest-sha256", help="Trusted manifest hash supplied with the release")
+    parser.add_argument("--target-python", choices=sorted(av.TARGETS), help="Host CPython version")
+    parser.add_argument(
+        "--require-auroraview",
+        choices=(av.VERSION,),
+        help="Fail unless the first AuroraView package matches the reviewed Win64 runtime",
+    )
     args = parser.parse_args(argv)
+    strict = vars(args).pop("require_auroraview")
+    if strict and (not args.target_python or args.host == "unreal"):
+        parser.error("--require-auroraview requires a Python AuroraView host and --target-python")
     try:
         result = diagnose(**vars(args))
     except (ValueError, OSError, RecursionError):
         print(json.dumps({"error": "Invalid or changed DCC Buddy installation"}))
         return 1
     print(json.dumps(result, sort_keys=True))
+    if strict and result["checks"]["auroraViewCompatibility"] != "compatible":
+        return 1
     return 0
 
 

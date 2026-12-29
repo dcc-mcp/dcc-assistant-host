@@ -127,7 +127,7 @@ Use the emitted ZIP, manifest and installer checksums in the [offline installati
 The generic kit includes pure-Python host entry points and the verified frontend. Native wheels, licensed applications, Qt bindings, Gateway, DCC-MCP adapters and model credentials stay outside the kit. Match each runtime to the Python ABI inside its DCC.
 
 - [Maya Core staging](core-runtime.md) supplies the launch identity API absent from the original 0.22.5 distribution. The staging tool verifies every changed file and leaves the official wheel intact.
-- For earlier kits, [AuroraView Qt staging](auroraview-runtime.md) supplies the child-window fixes and the non-probing registry lookup. The official native extension remains byte-identical.
+- For the 0.1.6 kit, [stage the official AuroraView 0.5.24 runtime](auroraview-runtime.md#stage-and-verify-the-official-wheel) and check the editor's module order before launch. The earlier 0.5.17 overlay is a separate deployment.
 - [Blender](https://github.com/dcc-mcp/blender-assistant/blob/main/docs/offline-blender.md) has its own dependency set. Houdini and 3ds Max also require different Core version ranges. Use separate Python directories and never overwrite a shared wheel cache. With uv, specify `--link-mode copy` before staging anything that will be changed.
 - The [external Unreal 4.18 launcher](https://github.com/dcc-mcp/unreal-assistant/blob/main/docs/python-sidecar.md) runs with a native 64-bit CPython and verified local wheels. The older frozen reference is unnecessary.
 

@@ -1,4 +1,4 @@
-"""Stage AuroraView 0.5.17 Win64 with the reviewed PR 580 and 582 integration."""
+"""Stage official AuroraView 0.5.24 or the independent legacy 0.5.17 Qt overlay."""
 
 import argparse
 import csv
@@ -14,9 +14,10 @@ from contextlib import ExitStack
 from email.parser import BytesParser
 from pathlib import Path
 
-# Allow isolated invocation with python -I -S. Only the trusted sibling is needed.
+# Allow isolated invocation with python -I -S. Use the SDK's trusted tools only.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
+    import auroraview_release as official
     import stage_core_runtime as shared
 finally:
     sys.path.pop(0)
@@ -27,6 +28,7 @@ PR = "623765c8d3b135501670a27f0909ce4db2c5c24e"
 VERSION = "0.5.17"
 LOCAL = VERSION + "+buddy." + PR[:12]
 FORMAT = "private-auroraview-runtime-v1"
+OFFICIAL_FORMAT = "official-auroraview-runtime-v1"
 DIST = f"auroraview-{VERSION}.dist-info/"
 NATIVE = "auroraview/_core.pyd"
 WHEELS = {
@@ -73,9 +75,12 @@ PATCH = {
 }
 
 
-def _wheel(path, tag):
-    shared._require(path.name == f"auroraview-{VERSION}-{tag}.whl", "Wrong wheel or target ABI")
-    pin = WHEELS[tag]
+def _wheel(path, tag, *, released=False):
+    version = official.VERSION if released else VERSION
+    layout_pin = official.LAYOUT if released else LAYOUT
+    dist = official.DIST if released else DIST
+    shared._require(path.name == f"auroraview-{version}-{tag}.whl", "Wrong wheel or target ABI")
+    pin = (official.WHEELS if released else WHEELS)[tag]
     raw = shared._read(path, pin.size)
     shared._require(
         len(raw) == pin.size and shared._sha(raw) == pin.sha256,
@@ -85,7 +90,7 @@ def _wheel(path, tag):
         entries = archive.infolist()
         layout = b"\0".join(sorted(e.filename.encode() for e in entries))
         shared._require(
-            shared._sha(layout) == LAYOUT
+            shared._sha(layout) == layout_pin
             and sum(e.file_size for e in entries) < 32 * 1024 * 1024
             and all(
                 e.orig_filename == e.filename
@@ -96,17 +101,26 @@ def _wheel(path, tag):
             "Unexpected wheel layout or non-regular member",
         )
         files = {e.filename: archive.read(e) for e in entries}
-    shared._verify_record(files, DIST + "RECORD")
-    metadata = BytesParser().parsebytes(files[DIST + "METADATA"])
-    wheel = BytesParser().parsebytes(files[DIST + "WHEEL"])
+    shared._verify_record(files, dist + "RECORD")
+    metadata = BytesParser().parsebytes(files[dist + "METADATA"])
+    wheel = BytesParser().parsebytes(files[dist + "WHEEL"])
     shared._require(
         metadata.get_all("Name") == ["auroraview"]
-        and metadata.get_all("Version") == [VERSION]
+        and metadata.get_all("Version") == [version]
         and wheel.get_all("Root-Is-Purelib") == ["false"]
         and wheel.get_all("Tag") == [tag],
         "Incorrect distribution or native tag",
     )
     shared._check_native(files[NATIVE], pin)
+    if released:
+        shared._require(
+            shared._sha(files[official.RECORD]) == pin.record_sha256,
+            "Official AuroraView RECORD mismatch",
+        )
+        shared._require(
+            not official.missing_adapter_apis(files["auroraview/adapter/__init__.py"]),
+            "Missing AuroraView adapter APIs",
+        )
     return files
 
 
@@ -144,16 +158,55 @@ def _assemble(files, replacements):
     return payload
 
 
-def verify(root, sha256):
+def _official_manifest(target_python, inventory):
+    shared._require(target_python in official.TARGETS, "Unsupported CPython target")
+    tag = official.TARGETS[target_python]
+    pin = official.WHEELS[tag]
+    shared._require(
+        shared._sha(shared._json(inventory)) == pin.inventory_sha256,
+        "Unexpected official AuroraView inventory",
+    )
+    return {
+        "format": OFFICIAL_FORMAT,
+        "distribution": "auroraview",
+        "local_version": official.VERSION,
+        "target": {"platform": "win_amd64", "cpython": target_python, "tag": tag},
+        "repository": REPO,
+        "wheel": {
+            "name": f"auroraview-{official.VERSION}-{tag}.whl",
+            "version": official.VERSION,
+            "release_tag": official.TAG,
+            "release_commit": official.COMMIT,
+            "checksums_sha256": official.CHECKSUMS_SHA256,
+            **pin._asdict(),
+        },
+        "files": inventory,
+    }
+
+
+def verify(root, sha256, *, target_python=None, require_official=False):
+    if require_official:
+        shared._require(target_python in official.TARGETS, "An exact CPython target is required")
     root = shared._local(root)
     shared._regular(root, directory=True)
     raw = shared._read(root / shared.MANIFEST, 1024 * 1024)
     shared._require(shared._sha(raw) == sha256, "Manifest SHA-256 mismatch")
     manifest = json.loads(raw)
-    shared._require(
-        manifest["format"] == FORMAT and manifest["local_version"] == LOCAL,
-        "Unexpected AuroraView runtime identity",
-    )
+    target = manifest["target"]["cpython"]
+    if target_python is not None:
+        shared._require(target == target_python, "Staged CPython target mismatch")
+    if manifest["format"] == OFFICIAL_FORMAT:
+        expected = _official_manifest(target, manifest["files"])
+        shared._require(raw == shared._json(expected), "Unexpected official release identity")
+    else:
+        shared._require(
+            not require_official
+            and manifest["format"] == FORMAT
+            and manifest["local_version"] == LOCAL
+            and target in shared.TARGETS
+            and manifest["target"]["tag"] == shared.TARGETS[target],
+            "Unexpected AuroraView runtime identity",
+        )
     shared._verify_tree(root, {**manifest["files"], **shared._inventory({shared.MANIFEST: raw})})
     return manifest
 
@@ -176,6 +229,31 @@ def _publish(root, files, manifest):
         verify(root, pin)
         undo.pop_all()
     return pin
+
+
+def stage_official(wheel, target_python, output):
+    """Keep every vendor file intact, including WHEEL, RECORD and the original license."""
+    root = shared._local(output)
+    shared._require(not os.path.lexists(root), "Output must be a new private directory")
+    shared._require(target_python in official.TARGETS, "Unsupported CPython target")
+    tag = official.TARGETS[target_python]
+    files = _wheel(shared._local(wheel), tag, released=True)
+    payload = {"python/" + name: data for name, data in files.items()}
+    manifest = _official_manifest(target_python, shared._inventory(payload))
+    pin = _publish(root, payload, shared._json(manifest))
+    return _receipt(root, manifest, pin)
+
+
+def _receipt(root, manifest, pin):
+    return {
+        "output": str(root),
+        "local_version": manifest["local_version"],
+        "manifest_sha256": pin,
+        "files": len(manifest["files"]),
+        "tag": manifest["target"]["tag"],
+        "target_python": manifest["target"]["cpython"],
+        "wheel_sha256": manifest["wheel"]["sha256"],
+    }
 
 
 def stage(wheel, core_repo, target_python, output):
@@ -215,13 +293,7 @@ def stage(wheel, core_repo, target_python, output):
         "files": shared._inventory(payload),
     }
     pin = _publish(root, payload, shared._json(manifest))
-    return {
-        "output": str(root),
-        "local_version": LOCAL,
-        "manifest_sha256": pin,
-        "files": len(payload),
-        "tag": tag,
-    }
+    return _receipt(root, manifest, pin)
 
 
 def main(argv=None):
@@ -229,27 +301,40 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="action", required=True)
     build = commands.add_parser("stage")
     build.add_argument("--wheel", type=Path, required=True)
-    build.add_argument("--core-repo", type=Path, required=True, help="Local AuroraView clone")
+    inputs = build.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--official", action="store_true", help="Unmodified 0.5.24 release")
+    inputs.add_argument("--core-repo", type=Path, help="Legacy 0.5.17 overlay only")
     build.add_argument("--target-python", choices=sorted(shared.TARGETS), required=True)
     build.add_argument("--output", type=Path, required=True)
     check = commands.add_parser("verify")
     check.add_argument("--root", type=Path, required=True)
     check.add_argument("--manifest-sha256", required=True)
+    check.add_argument(
+        "--official", action="store_true", help="Require the official 0.5.24 release"
+    )
+    check.add_argument("--target-python", choices=sorted(shared.TARGETS))
     args = parser.parse_args(argv)
     try:
-        if args.action == "stage":
+        if args.action == "stage" and args.official:
+            result = stage_official(args.wheel, args.target_python, args.output)
+        elif args.action == "stage":
             result = stage(args.wheel, args.core_repo, args.target_python, args.output)
         else:
-            info = verify(args.root, args.manifest_sha256)
-            result = {
-                "verified": True,
-                "files": len(info["files"]),
-                "manifest_sha256": args.manifest_sha256,
-            }
+            if args.official and not args.target_python:
+                parser.error("verify --official requires --target-python")
+            info = verify(
+                args.root,
+                args.manifest_sha256,
+                target_python=args.target_python,
+                require_official=args.official,
+            )
+            result = {"verified": True, **_receipt(args.root, info, args.manifest_sha256)}
     except (
         OSError,
         ValueError,
         KeyError,
+        TypeError,
+        SyntaxError,
         csv.Error,
         zipfile.BadZipFile,
         subprocess.SubprocessError,

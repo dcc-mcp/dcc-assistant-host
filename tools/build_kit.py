@@ -330,6 +330,7 @@ def _package(wheels, archive, service, service_sha256, service_licenses, web_sha
     files["launch/environment.ps1"] = read(ROOT / "launch/environment.ps1")
     files["launch/entry.py"] = read(ROOT / "launch/entry.py")
     files["launch/check_environment.py"] = read(ROOT / "tools/check_environment.py")
+    files["launch/auroraview_release.py"] = read(ROOT / "tools/auroraview_release.py")
     for host in hosts:
         files["launch/open_" + host + ".py"] = (
             "from pathlib import Path\nimport runpy\n\n"
