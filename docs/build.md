@@ -47,26 +47,28 @@ Older locks remain available for earlier integrations.
 ### Verify a Desktop-linked build
 
 For a release check, pass a local Desktop Git repository containing the
-[locked overlay revision](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/ec6796699ce98a121c0c20948356b16e0194ece6).
+[locked workbench revision](https://github.com/dcc-mcp/dcc-mcp-desktop/commit/5af9669123bde08d302ef3a8a134e776820c944d).
 The builder reads Git objects at that commit. The current branch and uncommitted
 edits do not affect verification. No Desktop or editor process is required.
 
 ```powershell
-& $python -I -B tools/build_workspace.py --source-root $clones --desktop-source $desktopSource --archive "$release\dcc-assistant-web-0.1.6.zip" --output linked-016.zip
+& $python -I -B tools/build_workspace.py --source-root $clones --desktop-source $desktopSource --archive "$release\dcc-assistant-web-0.1.10.zip" --output desktop-010.zip
 ```
 
-This check compares the [Desktop build pin](https://github.com/dcc-mcp/dcc-mcp-desktop/blob/ec6796699ce98a121c0c20948356b16e0194ece6/docs/assistant-build-pin.json)
+This check compares the [Desktop build pin](https://github.com/dcc-mcp/dcc-mcp-desktop/blob/5af9669123bde08d302ef3a8a134e776820c944d/docs/assistant-build-pin.json)
 with the SDK source revision, CI run, version, filename and ZIP digest. It also
 checks all 105 public asset hashes, the stylesheet and the embedded CueMesh
 revision from Cargo.lock. Mismatches stop the build before any wheel is built.
 The receipt includes a `desktop` object only after this check passes. The
 service-free kit records these native inputs without bundling the binaries.
-This Desktop revision embeds CueMesh `86bbea17`, which predates the
-[structured scene inventory fix](https://github.com/dcc-mcp/cuemesh/pull/276).
+This Desktop revision embeds the [CueMesh integration build](https://github.com/dcc-mcp/cuemesh/commit/e382d06aa3e86e2d5ebb30266716f85225efd9d4).
+It includes bound editor reads, call model selection, scoped Maya link hints
+and range streaming. Use the [linked kit builder](desktop-ui.md#produce-a-linked-release)
+on the resulting full kit when a thin Qt installation is needed.
 
-The package lock checks built wheel names and versions. The
-[Maya SDK integration](https://github.com/dcc-mcp/maya-assistant/pull/4) uses
-its reviewed commit because the default branch still lacks the SDK dependency.
+The package lock checks built wheel names and versions. The current kit pins
+the merged [Maya dock](https://github.com/dcc-mcp/maya-assistant/pull/8) and
+[Unreal companion](https://github.com/dcc-mcp/unreal-assistant/pull/6).
 The 3ds Max assistant requires the
 [0.1.2 adapter](https://github.com/try-auroraview/auroraview-3dsmax/tree/auroraview-3dsmax-v0.1.2).
 Older web selections keep their original package revisions. Omit

@@ -231,3 +231,26 @@ matches, an expired frame and a changed file stop the action.
 Only a deliberate click may start either operation. A late or missing receipt
 does not cause a second selection. Older releases and hosts without negotiated
 support keep the reply text readable without offering that action.
+
+## Review media without leaving the editor
+
+Drop files over the linked conversation or paste an image into its focused
+composer. The selected runtime owns the attachment limits. A local video can
+be previewed before sending. Opening a preview does not grant the model
+access to its bytes. Expand the player inside the panel and use Escape to
+return to the draft. No camera, timeline or scene object is created.
+
+For a video referenced in a settled reply, the workbench offers playback only
+inside the selected project. The local service must also authorize the
+canonical file. Supported link extensions are MP4, WebM and MOV. The host
+WebView must support the codec. A video link does not launch another application
+or open an unrestricted file URL.
+
+## Diagnose a missing workbench
+
+On Windows, two profiles can report the same port when one listener uses a
+wildcard address. The SDK checks the native owner of both listeners and rejects
+ambiguous matches. A matching Desktop can choose a free loopback port when its
+implicit default is occupied. An explicit port remains fixed. Check the
+current profile's endpoint descriptors after a restart. Keep the editor and
+Desktop on the same local profile without changing firewall or LAN settings.

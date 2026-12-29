@@ -297,12 +297,12 @@
       "packages": {
         "unreal-assistant": {
           "repo": "dcc-mcp/unreal-assistant",
-          "revision": "0e3d7cf08936a7fc9bb02f9c8f7b8c0d019b9fda",
+          "revision": "37be396aa503df75b705d234f6e9f68602a978fe",
           "version": "0.1.0"
         },
         "maya-assistant": {
           "repo": "dcc-mcp/maya-assistant",
-          "revision": "2c2a603e84274731a97c001d60d2e1ff54775fcc",
+          "revision": "5323dedaefffcd098e9d692ce7b31d8797bca710",
           "version": "0.1.0"
         },
         "auroraview-maya": {
@@ -384,11 +384,11 @@
   "native": {
     "desktop": {
       "repo": "dcc-mcp/dcc-mcp-desktop",
-      "revision": "ec6796699ce98a121c0c20948356b16e0194ece6"
+      "revision": "5af9669123bde08d302ef3a8a134e776820c944d"
     },
     "cuemesh": {
       "repo": "dcc-mcp/cuemesh",
-      "revision": "e469614e465e20b2e21b87b3a682971414677595"
+      "revision": "e382d06aa3e86e2d5ebb30266716f85225efd9d4"
     },
     "maya-adapter": {
       "repo": "dcc-mcp/dcc-mcp-maya",
